@@ -473,19 +473,31 @@ async function loadRealData() {
   ]);
   S.profiles = {};
   (profiles || []).forEach(p => { S.profiles[p.id] = p; });
+  let myMemberships = memberships;
   if (!S.profiles[uid]) {
-    /* First login: create my profile row (username from the email). */
-    const email = (S.session.user.email || "ember").split("@")[0];
-    const created = await SB.write("profiles", "POST", "", {
-      id: uid, username: email.replace(/[^a-z0-9_]/gi, "_").toLowerCase(),
-      display_name: email, theme_colour: "#ff6a00", is_ai: false,
-      show_read_receipts: true
-    }, ["show_read_receipts", "owner_name"]);
-    const row = Array.isArray(created) ? created[0] : created;
-    if (row) S.profiles[uid] = row;
+    /* No profile yet (account predates the schema, or first login):
+       self-heal via the allowlist-checked RPC — direct profile INSERT is
+       deliberately not granted to clients. */
+    try {
+      await SB.req("/rest/v1/rpc/ember_ensure_profile", { method: "POST", body: {} });
+    } catch (e) {
+      throw new Error("Signed in, but no Ember profile for this account (" +
+        e.message + "). Ask Jade/Gold to check the allowlist.");
+    }
+    const [p2, m2] = await Promise.all([
+      SB.rest("profiles", "select=*"),
+      SB.rest("room_members", "select=*&user_id=eq." + uid)
+    ]);
+    S.profiles = {};
+    (p2 || []).forEach(p => { S.profiles[p.id] = p; });
+    myMemberships = m2;
+    if (!S.profiles[uid]) {
+      throw new Error("Signed in, but your Ember profile could not be created. " +
+        "Ask Jade/Gold to run supabase/patch-grants.sql.");
+    }
   }
   S.me = S.profiles[uid];
-  const roomIds = (memberships || []).map(m => m.room_id);
+  const roomIds = (myMemberships || []).map(m => m.room_id);
   S.rooms = {}; S.roomMembers = {}; S.messages = {}; S.reactions = {}; S.files = {};
   if (!roomIds.length) return;
   const inList = "(" + roomIds.join(",") + ")";
