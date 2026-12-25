@@ -36,6 +36,8 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -55,6 +57,8 @@ public class MainActivity extends Activity {
     private WebView web;
     private ValueCallback<Uri[]> fileChooserCallback;
     private final AtomicInteger notifSeq = new AtomicInteger(1000);
+    /** room_id -> notification id, so seen messages can clear theirs. */
+    private final Map<String, Integer> notifByRoom = new ConcurrentHashMap<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -314,6 +318,13 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void notify(String title, String body) {
+            notify(title, body, "");
+        }
+
+        /** One live notification per room (replaced, not stacked), so it
+            can be cancelled the moment the message is seen in-app. */
+        @JavascriptInterface
+        public void notify(String title, String body, String roomId) {
             try {
                 Intent open = new Intent(MainActivity.this, MainActivity.class);
                 open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -333,7 +344,34 @@ public class MainActivity extends Activity {
                         .setAutoCancel(true);
                 NotificationManager nm = (NotificationManager)
                         getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null) nm.notify(notifSeq.incrementAndGet(), b.build());
+                if (nm != null) {
+                    int id;
+                    if (roomId != null && !roomId.isEmpty()) {
+                        Integer existing = notifByRoom.get(roomId);
+                        id = existing != null ? existing : notifSeq.incrementAndGet();
+                        notifByRoom.put(roomId, id);
+                    } else {
+                        id = notifSeq.incrementAndGet();
+                    }
+                    nm.notify(id, b.build());
+                }
+            } catch (Exception ignored) { }
+        }
+
+        /** Cancel the notification(s) for a room once seen; empty = all. */
+        @JavascriptInterface
+        public void clearNotifications(String roomId) {
+            try {
+                NotificationManager nm = (NotificationManager)
+                        getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm == null) return;
+                if (roomId != null && !roomId.isEmpty()) {
+                    Integer id = notifByRoom.remove(roomId);
+                    if (id != null) nm.cancel(id);
+                } else {
+                    nm.cancelAll();
+                    notifByRoom.clear();
+                }
             } catch (Exception ignored) { }
         }
 
