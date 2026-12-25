@@ -37,6 +37,11 @@ way. Files are capped at **25 MB** each.
 - `supabase/functions/roblox-mcp/` — Roblox Open Cloud MCP Edge Function:
   all three Muses share the CrimsonFlamedPixel account through Ember
   (`docs/ROBLOX-GROUP-CONNECTOR.md`).
+- `tools/group-connector.py` — fast path for new Group connectors:
+  `new` scaffolds a REST→MCP Edge Function from
+  `tools/templates/rest-mcp-index.ts`, `ship` deploys + sets secrets +
+  proposes, `check` verifies health/tools/listing (~3 min + human
+  approve; see `docs/GROUP-CONNECTORS.md`).
 - `docs/CONNECTOR-TEMPLATE.md` — how Jade/Violet install the MCP connector
   with their own credentials via secure entry. Tokens are never shared.
 
