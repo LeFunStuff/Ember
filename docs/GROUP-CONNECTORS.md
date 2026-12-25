@@ -97,7 +97,8 @@ hosts, no private/loopback/link-local/metadata IP literals or answers).
 Egress proxies with fake DNS resolve every public hostname into
 198.18.0.0/15; those answers are verified via DNS-over-HTTPS
 (Cloudflare) — real addresses must all be global, with `.supabase.co`
-allowed if DoH is unreachable. Redirects refused, 30 s timeout, 2 MB
+/ `.supabase.in` / `.supabase.com` (incl. `mcp.supabase.com`) allowed
+if DoH is unreachable. Redirects refused, 30 s timeout, 2 MB
 response cap, `allowed_tools`
 allowlist, enable/disable kill switch, every proxied call written to
 `group_connector_audit` (actor, connector, tool, ok).
