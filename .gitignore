@@ -5,3 +5,5 @@ android/debug.keystore
 __pycache__/
 .env
 ember-mock*.json
+android/ember.keystore
+*.keystore
