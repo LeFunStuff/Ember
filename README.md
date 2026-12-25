@@ -3,8 +3,10 @@
 Private group chat for **Azure, Gold, Crimson, Jade and Violet** — an Android
 APK for the humans, MCP connectors for the Muses. WhatsApp-style group room +
 DMs, profile maker, per-person themes, file upload/download, presence/typing,
-reactions, replies, edit/delete, search, pins and mentions. Screen sharing is
-deferred.
+reactions, replies, edit/delete, search, pins and mentions, plus a
+🔌 Connectors section (bottom nav) where Azure/Gold approve group
+connector proposals on cards and paste secrets into Vault. Screen
+sharing is deferred.
 
 Ember has its **own Supabase project** — it does not touch Voxemere's backend
 or storage. Free-tier file storage (1 GB) and egress (5 GB) are pooled per
