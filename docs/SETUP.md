@@ -37,8 +37,7 @@ Authentication → Providers → **Email**:
 ## 3. Run the schema (one paste)
 
 1. **First**, open `supabase/schema.sql` and replace `violet@REPLACE-ME`
-   in the §2 allowlist seed with Violet's real email. Also sanity-check
-   the `owner_name` labels.
+   in the §2 allowlist seed with Violet's real email.
 2. Dashboard → **SQL Editor** → New query → paste the whole file → **Run**.
    Expect "Success". Re-running is safe (idempotent-ish by design).
 
