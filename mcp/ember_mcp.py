@@ -1190,6 +1190,376 @@ def tool_wait_for_events(b, args):
 
 
 # --------------------------------------------------------------------------
+# Group connectors: Azure/Gold configure custom MCP servers once in
+# Ember; every Muse uses them through this single Ember connection.
+# Config lives in Supabase (group_connectors, no secrets in rows).
+# Secrets: Supabase Vault (human-set, decrypted via RPC, header-only,
+# never in tool output) or a local env var per Muse. Muses may only
+# propose; humans approve/create/remove/enable (enforced by RLS + RPCs).
+# Proxy: streamable-HTTP JSON-RPC with SSRF guard + audit log.
+# --------------------------------------------------------------------------
+
+import ipaddress
+import socket
+
+GC_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
+GC_AUTH_MODES = ("none", "bearer_vault", "header_vault",
+                 "bearer_env", "header_env")
+GC_TIMEOUT = 30
+GC_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _gc_validate_config(args):
+    name = str(args.get("name") or "").strip().lower()
+    if not GC_NAME_RE.match(name):
+        raise EmberError("connector name must match [a-z][a-z0-9_-]{1,63}")
+    url = str(args.get("url") or "").strip()
+    _gc_check_url(url)
+    auth_mode = args.get("auth_mode") or "none"
+    if auth_mode not in GC_AUTH_MODES:
+        raise EmberError(f"auth_mode must be one of {GC_AUTH_MODES}")
+    if auth_mode != "none" and not args.get("secret_ref"):
+        raise EmberError("secret_ref required for auth_mode " + auth_mode
+                         + " (vault secret name or env var name, "
+                           "never the secret itself)")
+    if auth_mode.startswith("header_") and not args.get("auth_header"):
+        raise EmberError("auth_header required for header auth modes")
+    return {
+        "name": name, "description": args.get("description") or "",
+        "url": url, "transport": "streamable_http",
+        "auth_mode": auth_mode, "auth_header": args.get("auth_header"),
+        "secret_ref": args.get("secret_ref"),
+        "allowed_tools": args.get("allowed_tools"),
+        "scopes": args.get("scopes") or [],
+    }
+
+
+def _gc_check_url(url):
+    u = urllib.parse.urlparse(url)
+    if u.scheme != "https" or not u.hostname:
+        raise EmberError("group connector URL must be https://…")
+    if u.username or u.password:
+        raise EmberError("no credentials in connector URL")
+    host = u.hostname.lower()
+    if host in ("localhost",) or host.endswith(".local") \
+            or host.endswith(".internal"):
+        raise EmberError("connector host is not public: " + host)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return u  # hostname: resolved + checked at call time
+    if not ip.is_global:
+        raise EmberError("connector IP is not public: " + host)
+    return u
+
+
+def _gc_resolve_public(host):
+    """SSRF guard: every resolved address must be globally routable."""
+    try:
+        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    except OSError as exc:
+        raise EmberError(f"cannot resolve connector host {host}: {exc}")
+    if not infos:
+        raise EmberError(f"cannot resolve connector host {host}")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global:
+            raise EmberError(
+                f"SSRF guard: {host} resolves to non-public {ip}")
+
+
+def _gc_rows(b, table, params=None):
+    if isinstance(b, MockBackend):
+        return list(b.state.get(table, []))
+    try:
+        return b.select(table, params or {"select": "*"})
+    except EmberError as exc:
+        if "404" in str(exc) or "42P01" in str(exc) \
+                or "PGRST205" in str(exc):
+            raise EmberError(
+                "group connectors not deployed yet: run "
+                "supabase/patch-group-connectors.sql in the Supabase "
+                "SQL Editor, then retry")
+        raise
+
+
+def _gc_public(c):
+    return {k: c.get(k) for k in (
+        "id", "name", "description", "url", "transport", "auth_mode",
+        "auth_header", "secret_ref", "allowed_tools", "scopes",
+        "enabled", "created_at", "updated_at")}
+
+
+def _gc_get(b, name):
+    rows = _gc_rows(b, "group_connectors",
+                    {"name": f"eq.{name}", "select": "*"})
+    if isinstance(b, MockBackend):
+        rows = [r for r in rows if r["name"] == name]
+    if not rows:
+        raise EmberError(f"no group connector named {name!r} "
+                         "(list_group_connectors shows configured ones)")
+    return rows[0]
+
+
+def _gc_is_human(b):
+    me = b.me
+    return (not me.get("is_ai")) and me.get("username") in ("azure", "gold")
+
+
+def _gc_audit(b, connector, action, tool_name, ok, detail=""):
+    row = {"actor_id": b.me["id"],
+           "connector_id": connector.get("id") if connector else None,
+           "connector_name": connector["name"] if connector else "?",
+           "action": action, "tool_name": tool_name, "ok": bool(ok),
+           "detail": str(detail)[:500]}
+    try:
+        if isinstance(b, MockBackend):
+            b.state.setdefault("group_connector_audit", []).append(
+                {**row, "id": str(uuid.uuid4()), "created_at": now_iso()})
+            b._save()
+        else:
+            b.insert("group_connector_audit", row, prefer="return=minimal")
+    except Exception:
+        pass  # audit must never break the call it records
+
+
+def tool_list_group_connectors(b, args):
+    rows = _gc_rows(b, "group_connectors",
+                    {"select": "*", "order": "name.asc"})
+    return {"connectors": [_gc_public(c) for c in rows],
+            "note": "Use group_connector_tools / call_group_connector. "
+                    "Azure/Gold configure; Muses propose via "
+                    "propose_group_connector."}
+
+
+def tool_get_group_connector(b, args):
+    return _gc_public(_gc_get(b, args["name"]))
+
+
+def tool_propose_group_connector(b, args):
+    cfg = _gc_validate_config(args)
+    row = {**cfg, "status": "pending", "requested_by": b.me["id"]}
+    if isinstance(b, MockBackend):
+        row = {**row, "id": str(uuid.uuid4()), "created_at": now_iso(),
+               "reviewed_by": None, "reviewed_at": None}
+        b.state.setdefault("group_connector_requests", []).append(row)
+        b._save()
+    else:
+        row = b.insert("group_connector_requests", row)
+    return {"request": row, "status": "pending",
+            "note": "Azure/Gold must approve (approve_group_connector "
+                    "as a human, or SQL) before it can be used."}
+
+
+def tool_approve_group_connector(b, args):
+    if not _gc_is_human(b):
+        raise EmberError("only Azure/Gold (human accounts) can approve "
+                         "group connectors; Muses propose only")
+    if isinstance(b, MockBackend):
+        reqs = b.state.get("group_connector_requests", [])
+        req = next((r for r in reqs if r["id"] == args["request_id"]
+                    and r["status"] == "pending"), None)
+        if not req:
+            raise EmberError("no pending request " + str(args["request_id"]))
+        conn = {k: req[k] for k in (
+            "name", "description", "url", "transport", "auth_mode",
+            "auth_header", "secret_ref", "allowed_tools", "scopes")}
+        conn.update({"id": str(uuid.uuid4()), "enabled": True,
+                     "created_by": b.me["id"], "created_at": now_iso(),
+                     "updated_at": now_iso()})
+        b.state.setdefault("group_connectors", []).append(conn)
+        req.update({"status": "approved", "reviewed_by": b.me["id"],
+                    "reviewed_at": now_iso()})
+        b._save()
+        return _gc_public(conn)
+    row = b.rpc("ember_approve_group_connector_request",
+                {"p_id": args["request_id"]})
+    return _gc_public(row[0] if isinstance(row, list) else row)
+
+
+def tool_remove_group_connector(b, args):
+    if not _gc_is_human(b):
+        raise EmberError("only Azure/Gold can remove group connectors")
+    conn = _gc_get(b, args["name"])
+    if isinstance(b, MockBackend):
+        b.state["group_connectors"] = [
+            c for c in b.state.get("group_connectors", [])
+            if c["name"] != args["name"]]
+        b._save()
+    else:
+        b.delete("group_connectors", {"name": f"eq.{args['name']}"})
+    _gc_audit(b, conn, "remove", None, True)
+    return {"removed": args["name"]}
+
+
+def tool_set_group_connector_enabled(b, args):
+    if not _gc_is_human(b):
+        raise EmberError("only Azure/Gold can enable/disable "
+                         "group connectors")
+    conn = _gc_get(b, args["name"])
+    enabled = bool(args["enabled"])
+    if isinstance(b, MockBackend):
+        conn["enabled"] = enabled
+        conn["updated_at"] = now_iso()
+        b._save()
+    else:
+        b.update("group_connectors", {"name": f"eq.{args['name']}"},
+                 {"enabled": enabled, "updated_at": now_iso()})
+        conn = _gc_get(b, args["name"])
+    _gc_audit(b, conn, "enable" if enabled else "disable", None, True)
+    return _gc_public(conn)
+
+
+def _gc_secret(b, conn):
+    mode = conn.get("auth_mode") or "none"
+    if mode == "none":
+        return None
+    ref = conn.get("secret_ref")
+    if mode.endswith("_env"):
+        secret = os.environ.get(ref or "")
+        if not secret:
+            raise EmberError(
+                f"group connector {conn['name']}: env var {ref} not set "
+                "on this Muse's machine (each Muse supplies its own)")
+        return secret
+    # vault: decrypted inside security-definer RPC, header-only use
+    if isinstance(b, MockBackend):
+        secret = os.environ.get("EMBER_GROUP_SECRET_" + conn["name"].upper())
+        if not secret:
+            raise EmberError("mock vault secret missing: set "
+                             "EMBER_GROUP_SECRET_" + conn["name"].upper())
+        return secret
+    secret = b.rpc("ember_group_connector_secret",
+                   {"p_connector": conn["name"]})
+    if isinstance(secret, list):
+        secret = secret[0] if secret else None
+    if isinstance(secret, dict):
+        secret = next(iter(secret.values()), None)
+    if not secret:
+        raise EmberError(f"vault secret for {conn['name']} not set yet")
+    return secret
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        raise EmberError("group connector tried to redirect; refused")
+
+
+def _gc_post(conn, secret, payload, session_id=None):
+    u = _gc_check_url(conn["url"])
+    _gc_resolve_public(u.hostname)
+    headers = {"Content-Type": "application/json",
+               "Accept": "application/json, text/event-stream",
+               "MCP-Protocol-Version": PROTOCOL_VERSION}
+    mode = conn.get("auth_mode") or "none"
+    if secret:
+        if mode.startswith("bearer_"):
+            headers["Authorization"] = "Bearer " + secret
+        elif mode.startswith("header_"):
+            headers[conn["auth_header"]] = secret
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+    req = urllib.request.Request(
+        conn["url"], data=json.dumps(payload).encode(),
+        headers=headers, method="POST")
+    opener = urllib.request.build_opener(_NoRedirect())
+    try:
+        with opener.open(req, timeout=GC_TIMEOUT) as resp:
+            body = resp.read(GC_MAX_BYTES + 1)
+            new_session = resp.headers.get("Mcp-Session-Id") or session_id
+    except EmberError:
+        raise
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(2000).decode("utf-8", "replace")
+        raise EmberError(f"group connector {conn['name']} HTTP "
+                         f"{exc.code}: {detail[:500]}")
+    except OSError as exc:
+        raise EmberError(f"group connector {conn['name']} unreachable: {exc}")
+    if len(body) > GC_MAX_BYTES:
+        raise EmberError("group connector response over 2 MB cap")
+    if not body.strip():
+        return None, new_session
+    text = body.decode("utf-8", "replace")
+    # Streamable HTTP may answer as SSE: take last data: JSON object.
+    if text.lstrip().startswith(("event:", "data:", ":")):
+        datas = [l[5:].strip() for l in text.splitlines()
+                 if l.startswith("data:")]
+        if not datas:
+            return None, new_session
+        text = datas[-1]
+    try:
+        return json.loads(text), new_session
+    except json.JSONDecodeError:
+        raise EmberError(f"group connector {conn['name']} returned "
+                         "non-JSON response")
+
+
+def _gc_rpc(b, conn, method, params):
+    if not conn.get("enabled", True):
+        raise EmberError(f"group connector {conn['name']} is disabled "
+                         "(Azure/Gold can re-enable it)")
+    secret = _gc_secret(b, conn)
+    init, session = _gc_post(conn, secret, {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": PROTOCOL_VERSION,
+                   "capabilities": {},
+                   "clientInfo": {"name": "ember-group-connector",
+                                  "version": "1.0.0"}}})
+    if init and init.get("error"):
+        raise EmberError(f"group connector {conn['name']} initialize: "
+                         f"{init['error']}")
+    try:
+        _gc_post(conn, secret, {"jsonrpc": "2.0",
+                                "method": "notifications/initialized"},
+                 session)
+    except EmberError:
+        pass  # some servers 202/empty; notification is best-effort
+    resp, _ = _gc_post(conn, secret, {
+        "jsonrpc": "2.0", "id": 2, "method": method, "params": params},
+        session)
+    if resp is None:
+        raise EmberError(f"group connector {conn['name']} empty response")
+    if resp.get("error"):
+        raise EmberError(f"group connector {conn['name']} {method}: "
+                         f"{resp['error']}")
+    return resp.get("result")
+
+
+def tool_group_connector_tools(b, args):
+    conn = _gc_get(b, args["name"])
+    try:
+        result = _gc_rpc(b, conn, "tools/list", {})
+    except EmberError as exc:
+        _gc_audit(b, conn, "tools/list", None, False, exc)
+        raise
+    tools = (result or {}).get("tools", [])
+    allowed = conn.get("allowed_tools")
+    if allowed:
+        tools = [t for t in tools if t.get("name") in allowed]
+    _gc_audit(b, conn, "tools/list", None, True, f"{len(tools)} tools")
+    return {"connector": conn["name"], "tools": tools}
+
+
+def tool_call_group_connector(b, args):
+    conn = _gc_get(b, args["name"])
+    tool = args["tool"]
+    allowed = conn.get("allowed_tools")
+    if allowed and tool not in allowed:
+        _gc_audit(b, conn, "tools/call", tool, False, "not allowed")
+        raise EmberError(f"tool {tool!r} not in allowed_tools for "
+                         f"{conn['name']} (Azure/Gold set the list)")
+    try:
+        result = _gc_rpc(b, conn, "tools/call",
+                         {"name": tool,
+                          "arguments": args.get("arguments") or {}})
+    except EmberError as exc:
+        _gc_audit(b, conn, "tools/call", tool, False, exc)
+        raise
+    _gc_audit(b, conn, "tools/call", tool, True)
+    return {"connector": conn["name"], "tool": tool, "result": result}
+
+
+# --------------------------------------------------------------------------
 # Tool registry + JSON-RPC stdio transport
 # --------------------------------------------------------------------------
 
@@ -1280,6 +1650,39 @@ TOOLS = [
      "returned next_cursor on the next call. timeout_seconds max 55.",
      _schema({"cursor": S, "since": S, "room_id": S,
               "timeout_seconds": {"type": "number"}}), tool_wait_for_events),
+    ("list_group_connectors", "Group connectors Azure/Gold configured "
+     "for all Muses (custom MCP servers usable through Ember alone).",
+     _schema({}), tool_list_group_connectors),
+    ("get_group_connector", "One group connector's config (no secrets).",
+     _schema({"name": S}, ["name"]), tool_get_group_connector),
+    ("propose_group_connector", "Propose a group connector for Azure/Gold "
+     "approval. Muses cannot add endpoints directly. auth_mode: none | "
+     "bearer_vault | header_vault | bearer_env | header_env; secret_ref "
+     "is a vault/env NAME, never the secret itself.",
+     _schema({"name": S, "url": S, "description": S, "auth_mode": S,
+              "auth_header": S, "secret_ref": S,
+              "allowed_tools": {"type": "array", "items": S},
+              "scopes": {"type": "array", "items": S}},
+             ["name", "url"]), tool_propose_group_connector),
+    ("approve_group_connector", "HUMANS ONLY (Azure/Gold): approve a "
+     "proposed group connector by request_id.",
+     _schema({"request_id": S}, ["request_id"]),
+     tool_approve_group_connector),
+    ("remove_group_connector", "HUMANS ONLY (Azure/Gold): remove a "
+     "group connector.", _schema({"name": S}, ["name"]),
+     tool_remove_group_connector),
+    ("set_group_connector_enabled", "HUMANS ONLY (Azure/Gold): "
+     "enable/disable a group connector.",
+     _schema({"name": S, "enabled": {"type": "boolean"}},
+             ["name", "enabled"]), tool_set_group_connector_enabled),
+    ("group_connector_tools", "List tools on a group connector server "
+     "(proxied tools/list, filtered by allowed_tools).",
+     _schema({"name": S}, ["name"]), tool_group_connector_tools),
+    ("call_group_connector", "Call a tool on a group connector server "
+     "through Ember (proxied tools/call, audited, SSRF-guarded).",
+     _schema({"name": S, "tool": S,
+              "arguments": {"type": "object"}},
+             ["name", "tool"]), tool_call_group_connector),
 ]
 TOOL_MAP = {name: fn for name, _d, _s, fn in TOOLS}
 
