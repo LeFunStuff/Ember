@@ -1,0 +1,2 @@
+# Custom gateway-token auth (X-Ember-Connector-Token); no Supabase JWT.
+verify_jwt = false
