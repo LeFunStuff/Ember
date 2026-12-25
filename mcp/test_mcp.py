@@ -356,7 +356,8 @@ def main():
     os.environ["DEMO_TOKEN"] = "sekret"
     seen_gc = []
     orig_post = em._gc_post
-    def fake_post(conn_, secret, payload, session_id=None):
+    def fake_post(conn_, secret, payload, session_id=None,
+                  retryable=False):
         seen_gc.append((secret, payload.get("method")))
         if payload.get("method") == "initialize":
             return {"result": {}}, "sess-1"
@@ -389,6 +390,24 @@ def main():
     check("gc human disables", off["enabled"] is False)
     err = call_err(crimson, "group_connector_tools", {"name": "demo"})
     check("gc disabled refused", "disabled" in err)
+
+    # SSE/NDJSON response parsing (Supabase MCP framing)
+    sse = (b"id: 1\nretry: 1000\nevent: message\n"
+           b'data: {"jsonrpc":"2.0","method":"notifications/progress",'
+           b'"params":{}}\n\n'
+           b"event: message\n"
+           b'data: {"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n\n')
+    check("gc parse SSE id/retry + notification first",
+          em._gc_parse_body(sse, 2)["id"] == 2)
+    check("gc parse plain JSON",
+          em._gc_parse_body(b'{"id":2,"result":{}}', 2)["id"] == 2)
+    check("gc parse NDJSON",
+          em._gc_parse_body(b'{"method":"x"}\n{"id":2,"result":{}}\n',
+                            2)["id"] == 2)
+    check("gc parse ping-only None",
+          em._gc_parse_body(b": ping\n\n", 2) is None)
+    check("gc parse garbage None",
+          em._gc_parse_body(b"<html>nope</html>", 2) is None)
 
     # SSRF guard: proxy fake DNS (198.18/15) verified via DoH;
     # genuinely private answers still blocked.
