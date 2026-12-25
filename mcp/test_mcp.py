@@ -276,6 +276,43 @@ def main():
     check("stdio transport", proc.returncode == 0 and len(lines) == 3
           and lines[2]["result"]["structuredContent"]["rooms"])
 
+    # API-token mode (no network): header shape + whoami identity.
+    # The token must ride in X-Ember-Token with the anon key as Bearer
+    # JWT — a custom Bearer token is rejected by PostgREST (PGRST301).
+    seen = {}
+
+    class FakeTokenBackend(em.SupabaseBackend):
+        def _send(self, method, path, data, hdrs):
+            seen.update(hdrs)
+            seen["path"] = path
+            if path.startswith("/rest/v1/rpc/ember_whoami"):
+                body = json.dumps(
+                    {"id": "u-crimson", "username": "crimson"}).encode()
+            else:
+                body = b"[]"
+            return 200, {}, body
+
+    tb = FakeTokenBackend("https://example.supabase.co", "anon-key",
+                          "crimsonpixel@muse.ai", None,
+                          api_token="ember_deadbeef")
+    check("token mode whoami", tb.me["username"] == "crimson"
+          and seen["path"].startswith("/rest/v1/rpc/ember_whoami"))
+    check("token header, anon bearer",
+          seen.get("X-Ember-Token") == "ember_deadbeef"
+          and seen.get("Authorization") == "Bearer anon-key"
+          and seen.get("apikey") == "anon-key")
+    made = em.make_backend({"EMBER_SUPABASE_URL": "https://x.supabase.co",
+                            "EMBER_SUPABASE_ANON_KEY": "k",
+                            "EMBER_API_TOKEN": "ember_abc"})
+    check("make_backend token-only config",
+          isinstance(made, em.SupabaseBackend)
+          and made.api_token == "ember_abc")
+    try:
+        em.SupabaseBackend("https://x.supabase.co", "k", None, None)
+        check("missing config refused", False)
+    except em.EmberError as exc:
+        check("missing config refused", "EMBER_API_TOKEN" in str(exc))
+
     print(f"\nALL {len(PASS)} CHECKS PASSED")
 
 
