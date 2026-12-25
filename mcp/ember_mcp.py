@@ -1206,6 +1206,7 @@ GC_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 GC_AUTH_MODES = ("none", "bearer_vault", "header_vault",
                  "bearer_env", "header_env")
 GC_TIMEOUT = 30
+GC_PROTOCOL_VERSION = "2025-06-18"
 GC_MAX_BYTES = 2 * 1024 * 1024
 
 
@@ -1537,12 +1538,125 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise EmberError("group connector tried to redirect; refused")
 
 
-def _gc_post(conn, secret, payload, session_id=None):
+def _gc_parse_body(body, want_id=None):
+    """Parse a streamable-HTTP MCP response body.
+
+    Servers answer as plain JSON, SSE (event:/id:/retry:/data: lines,
+    possibly notifications before the real reply, multi-line data),
+    or NDJSON. Pick the JSON-RPC object matching want_id, else the
+    last one carrying result/error. Returns None for empty/ping-only.
+    """
+    text = body.decode("utf-8", "replace").lstrip("\ufeff")
+    if not text.strip():
+        return None
+    try:
+        return json.loads(text, strict=False)
+    except json.JSONDecodeError:
+        pass
+    # JSON object followed by trailing junk / second object, or
+    # control characters inside strings: decode from each '{'.
+    decoder = json.JSONDecoder(strict=False)
+    scanned = []
+    for m in re.finditer(r"\{", text):
+        try:
+            obj, _ = decoder.raw_decode(text[m.start():])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and want_id is not None \
+                and obj.get("id") == want_id:
+            scanned.append(obj)
+            break
+    if scanned:
+        return scanned[0]
+    candidates = []
+    # SSE events separated by blank lines; data: lines join with \n.
+    for event in re.split(r"\r?\n\r?\n", text):
+        datas = [l[5:].lstrip() for l in event.splitlines()
+                 if l.startswith("data:")]
+        chunks = ["\n".join(datas)] if datas else [event.strip()]
+        for chunk in chunks:
+            if not chunk or chunk == "[DONE]":
+                continue
+            try:
+                obj = json.loads(chunk)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                candidates.append(obj)
+    if not candidates:  # NDJSON / stray lines
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("data:"):
+                line = line[5:].strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                candidates.append(obj)
+    if not candidates:
+        return None
+    if want_id is not None:
+        for obj in candidates:
+            if obj.get("id") == want_id:
+                return obj
+    for obj in reversed(candidates):
+        if "result" in obj or "error" in obj:
+            return obj
+    return candidates[-1]
+
+
+def _gc_post_curl(conn, headers, data):
+    """Curl transport fallback: some remotes (Supabase MCP via egress
+    proxy) truncate urllib bodies mid-JSON; curl completes them.
+    Headers (incl. secret) go in a 0600 config file, never argv."""
+    import shutil
+    import subprocess
+    import tempfile
+    curl = shutil.which("curl")
+    if not curl:
+        return None
+    cfg = "".join(f'header = "{k}: {v}"\n' for k, v in headers.items())
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = os.path.join(td, "curl.cfg")
+        body_path = os.path.join(td, "body.json")
+        hdr_path = os.path.join(td, "headers.txt")
+        fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(cfg)
+        with open(body_path, "wb") as fh:
+            fh.write(data)
+        proc = subprocess.run(
+            [curl, "-sS", "--max-time", str(GC_TIMEOUT),
+             "--max-redirs", "0", "-K", cfg_path,
+             "-D", hdr_path, "--data-binary", "@" + body_path,
+             conn["url"]],
+            capture_output=True, timeout=GC_TIMEOUT + 10)
+        if proc.returncode != 0:
+            return None
+        body = proc.stdout
+        ctype, session = "", None
+        try:
+            for line in open(hdr_path, errors="replace"):
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    if k.strip().lower() == "content-type":
+                        ctype = v.strip()
+                    if k.strip().lower() == "mcp-session-id":
+                        session = v.strip()
+        except OSError:
+            pass
+        return body, ctype, session
+
+
+def _gc_post(conn, secret, payload, session_id=None, retryable=False):
     u = _gc_check_url(conn["url"])
     _gc_resolve_public(u.hostname)
     headers = {"Content-Type": "application/json",
                "Accept": "application/json, text/event-stream",
-               "MCP-Protocol-Version": PROTOCOL_VERSION}
+               "MCP-Protocol-Version": GC_PROTOCOL_VERSION}
     mode = conn.get("auth_mode") or "none"
     if secret:
         if mode.startswith("bearer_"):
@@ -1551,39 +1665,86 @@ def _gc_post(conn, secret, payload, session_id=None):
             headers[conn["auth_header"]] = secret
     if session_id:
         headers["Mcp-Session-Id"] = session_id
-    req = urllib.request.Request(
-        conn["url"], data=json.dumps(payload).encode(),
-        headers=headers, method="POST")
-    opener = urllib.request.build_opener(_NoRedirect())
-    try:
-        with opener.open(req, timeout=GC_TIMEOUT) as resp:
-            body = resp.read(GC_MAX_BYTES + 1)
-            new_session = resp.headers.get("Mcp-Session-Id") or session_id
-    except EmberError:
-        raise
-    except urllib.error.HTTPError as exc:
-        detail = exc.read(2000).decode("utf-8", "replace")
-        raise EmberError(f"group connector {conn['name']} HTTP "
-                         f"{exc.code}: {detail[:500]}")
-    except OSError as exc:
-        raise EmberError(f"group connector {conn['name']} unreachable: {exc}")
+    data = json.dumps(payload).encode()
+    # Flaky remotes drop connections mid-response ("Remote end closed
+    # connection without response"); retry idempotent posts only, so a
+    # tools/call with side effects is never silently replayed.
+    attempts = 3 if retryable else 1
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            conn["url"], data=data, headers=headers, method="POST")
+        opener = urllib.request.build_opener(_NoRedirect())
+        try:
+            with opener.open(req, timeout=GC_TIMEOUT) as resp:
+                # read(n) may return a partial chunked body; loop to EOF.
+                chunks, total = [], 0
+                while True:
+                    chunk = resp.read(8192)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > GC_MAX_BYTES:
+                        break
+                body = b"".join(chunks)
+                if (resp.headers.get("Content-Encoding") or "") \
+                        .lower() == "gzip" and body:
+                    import gzip as _gzip
+                    body = _gzip.decompress(body)
+                ctype = resp.headers.get("Content-Type") or ""
+                resp_headers = resp.headers
+                new_session = resp.headers.get("Mcp-Session-Id") \
+                    or session_id
+            # Truncated bodies (clean EOF mid-JSON) also retry.
+            if body.strip() and _gc_parse_body(
+                    body, payload.get("id")) is None \
+                    and attempt + 1 < attempts:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            break
+        except EmberError:
+            raise
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(2000).decode("utf-8", "replace")
+            raise EmberError(f"group connector {conn['name']} HTTP "
+                             f"{exc.code}: {detail[:500]}")
+        except (http.client.RemoteDisconnected,
+                http.client.IncompleteRead, ConnectionResetError,
+                BrokenPipeError) as exc:
+            if attempt + 1 < attempts:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            if retryable:
+                body, ctype, new_session = b"", "", session_id
+                break
+            raise EmberError(f"group connector {conn['name']} "
+                             f"unreachable: {exc}")
+        except OSError as exc:
+            raise EmberError(f"group connector {conn['name']} "
+                             f"unreachable: {exc}")
     if len(body) > GC_MAX_BYTES:
         raise EmberError("group connector response over 2 MB cap")
-    if not body.strip():
-        return None, new_session
-    text = body.decode("utf-8", "replace")
-    # Streamable HTTP may answer as SSE: take last data: JSON object.
-    if text.lstrip().startswith(("event:", "data:", ":")):
-        datas = [l[5:].strip() for l in text.splitlines()
-                 if l.startswith("data:")]
-        if not datas:
+    parsed = _gc_parse_body(body, payload.get("id")) \
+        if body.strip() else None
+    if parsed is None and retryable and payload.get("id") is not None:
+        got = _gc_post_curl(conn, headers, data)
+        if got:
+            cbody, ctype, csession = got
+            cparsed = _gc_parse_body(cbody, payload.get("id"))
+            if cparsed is not None:
+                body, parsed = cbody, cparsed
+                new_session = csession or new_session
+    if parsed is None:
+        if not body.strip():
             return None, new_session
-        text = datas[-1]
-    try:
-        return json.loads(text), new_session
-    except json.JSONDecodeError:
+        snippet = body[:200].decode("utf-8", "replace") \
+            .replace("\n", "\\n")
+        tail = body[-200:].decode("utf-8", "replace") \
+            .replace("\n", "\\n")
         raise EmberError(f"group connector {conn['name']} returned "
-                         "non-JSON response")
+                         f"non-JSON response ({ctype}, {len(body)}B): "
+                         f"{snippet!r} ... {tail!r}")
+    return parsed, new_session
 
 
 def _gc_rpc(b, conn, method, params):
@@ -1593,22 +1754,23 @@ def _gc_rpc(b, conn, method, params):
     secret = _gc_secret(b, conn)
     init, session = _gc_post(conn, secret, {
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": PROTOCOL_VERSION,
+        "params": {"protocolVersion": GC_PROTOCOL_VERSION,
                    "capabilities": {},
                    "clientInfo": {"name": "ember-group-connector",
-                                  "version": "1.0.0"}}})
+                                  "version": "1.0.0"}}},
+                       retryable=True)
     if init and init.get("error"):
         raise EmberError(f"group connector {conn['name']} initialize: "
                          f"{init['error']}")
     try:
         _gc_post(conn, secret, {"jsonrpc": "2.0",
                                 "method": "notifications/initialized"},
-                 session)
+                 session, retryable=True)
     except EmberError:
         pass  # some servers 202/empty; notification is best-effort
     resp, _ = _gc_post(conn, secret, {
         "jsonrpc": "2.0", "id": 2, "method": method, "params": params},
-        session)
+        session, retryable=(method == "tools/list"))
     if resp is None:
         raise EmberError(f"group connector {conn['name']} empty response")
     if resp.get("error"):
