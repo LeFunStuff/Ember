@@ -313,6 +313,71 @@ def main():
     except em.EmberError as exc:
         check("missing config refused", "EMBER_API_TOKEN" in str(exc))
 
+
+    # group connectors: propose (Muse) -> approve (human only) -> proxy
+    azure = em.Server(em.MockBackend(mock_file, "azure"))
+    prop = call(crimson, "propose_group_connector",
+                {"name": "demo", "url": "https://mcp.example.com/mcp",
+                 "description": "demo", "auth_mode": "bearer_env",
+                 "secret_ref": "DEMO_TOKEN",
+                 "allowed_tools": ["echo"]})
+    check("gc propose pending", prop["status"] == "pending")
+    err = call_err(crimson, "approve_group_connector",
+                   {"request_id": prop["request"]["id"]})
+    check("gc Muse cannot approve", "only Azure/Gold" in err)
+    err = call_err(crimson, "propose_group_connector",
+                   {"name": "bad", "url": "http://127.0.0.1/mcp"})
+    check("gc http/private URL refused", "https" in err)
+    azure.backend.reload()
+    conn = call(azure, "approve_group_connector",
+                {"request_id": prop["request"]["id"]})
+    check("gc human approves", conn["name"] == "demo" and conn["enabled"])
+    listed = call(crimson, "list_group_connectors")["connectors"]
+    check("gc list, no secret value",
+          len(listed) == 1 and "DEMO_TOKEN" == listed[0]["secret_ref"])
+    err = call_err(crimson, "call_group_connector",
+                   {"name": "demo", "tool": "delete_all"})
+    check("gc allowed_tools enforced", "not in allowed_tools" in err)
+    err = call_err(crimson, "remove_group_connector", {"name": "demo"})
+    check("gc Muse cannot remove", "only Azure/Gold" in err)
+    # proxy happy path with stubbed transport + secret from env
+    os.environ["DEMO_TOKEN"] = "sekret"
+    seen_gc = []
+    orig_post = em._gc_post
+    def fake_post(conn_, secret, payload, session_id=None):
+        seen_gc.append((secret, payload.get("method")))
+        if payload.get("method") == "initialize":
+            return {"result": {}}, "sess-1"
+        if payload.get("method") == "tools/list":
+            return {"result": {"tools": [{"name": "echo"},
+                                         {"name": "delete_all"}]}}, "sess-1"
+        if payload.get("method") == "tools/call":
+            return {"result": {"content": [{"type": "text",
+                    "text": "hi " + payload["params"]["arguments"]["x"]}]}}, "sess-1"
+        return None, session_id
+    em._gc_post = fake_post
+    try:
+        tools_gc = call(crimson, "group_connector_tools",
+                        {"name": "demo"})["tools"]
+        check("gc tools filtered", [t["name"] for t in tools_gc] == ["echo"])
+        res = call(crimson, "call_group_connector",
+                   {"name": "demo", "tool": "echo",
+                    "arguments": {"x": "ember"}})
+        check("gc proxied call", "hi ember" in json.dumps(res)
+              and seen_gc[0][0] == "sekret")
+    finally:
+        em._gc_post = orig_post
+        del os.environ["DEMO_TOKEN"]
+    audit_gc = crimson.backend.state.get("group_connector_audit", [])
+    check("gc audit logged", any(a["action"] == "tools/call" and a["ok"]
+                                 for a in audit_gc))
+    azure.backend.reload()
+    off = call(azure, "set_group_connector_enabled",
+               {"name": "demo", "enabled": False})
+    check("gc human disables", off["enabled"] is False)
+    err = call_err(crimson, "group_connector_tools", {"name": "demo"})
+    check("gc disabled refused", "disabled" in err)
+
     print(f"\nALL {len(PASS)} CHECKS PASSED")
 
 
