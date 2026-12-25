@@ -1376,10 +1376,18 @@ def tool_approve_group_connector(b, args):
                          "group connectors; Muses propose only")
     if isinstance(b, MockBackend):
         reqs = b.state.get("group_connector_requests", [])
-        req = next((r for r in reqs if r["id"] == args["request_id"]
-                    and r["status"] == "pending"), None)
+        req = next((r for r in reqs if r["id"] == args["request_id"]), None)
         if not req:
-            raise EmberError("no pending request " + str(args["request_id"]))
+            raise EmberError("no request " + str(args["request_id"]))
+        existing = next((c for c in b.state.get("group_connectors", [])
+                         if c["name"] == req["name"]), None)
+        if existing:  # idempotent duplicate approve
+            req.update({"status": "approved", "reviewed_by": b.me["id"],
+                        "reviewed_at": now_iso()})
+            b._save()
+            return _gc_public(existing)
+        if req["status"] != "pending":
+            raise EmberError("request is " + req["status"])
         conn = {k: req[k] for k in (
             "name", "description", "url", "transport", "auth_mode",
             "auth_header", "secret_ref", "allowed_tools", "scopes")}
