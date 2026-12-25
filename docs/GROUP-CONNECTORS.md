@@ -106,6 +106,12 @@ Transport: streamable HTTP JSON-RPC (initialize → tools/list|call,
 `Mcp-Session-Id` honoured, SSE responses parsed). Legacy SSE-only
 servers are not supported yet.
 
+## Supabase
+
+`supabase` — official hosted Supabase MCP, Ember project only,
+scoped PAT via `bearer_vault` (no Edge proxy). Setup + PAT
+permissions: `docs/SUPABASE-GROUP-CONNECTOR.md`.
+
 ## First connector: Roblox
 
 `roblox` — all three Muses share the CrimsonFlamedPixel account via a
