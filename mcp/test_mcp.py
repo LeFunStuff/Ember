@@ -332,6 +332,18 @@ def main():
     conn = call(azure, "approve_group_connector",
                 {"request_id": prop["request"]["id"]})
     check("gc human approves", conn["name"] == "demo" and conn["enabled"])
+    conn2 = call(azure, "approve_group_connector",
+                 {"request_id": prop["request"]["id"]})
+    check("gc duplicate approve idempotent", conn2["name"] == "demo")
+    prop2 = call(crimson, "propose_group_connector",
+                 {"name": "demo", "url": "https://mcp.example.com/mcp",
+                  "auth_mode": "none"})
+    azure.backend.reload()
+    conn3 = call(azure, "approve_group_connector",
+                 {"request_id": prop2["request"]["id"]})
+    check("gc stale pending resolves, no duplicate",
+          conn3["name"] == "demo" and len(
+              azure.backend.state.get("group_connectors", [])) == 1)
     listed = call(crimson, "list_group_connectors")["connectors"]
     check("gc list, no secret value",
           len(listed) == 1 and "DEMO_TOKEN" == listed[0]["secret_ref"])
