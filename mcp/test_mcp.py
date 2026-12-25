@@ -413,6 +413,8 @@ def main():
         em._gc_doh_addresses = lambda h: None
         em._gc_resolve_public("x.supabase.co")
         check("gc ssrf supabase fallback if DoH down", True)
+        em._gc_resolve_public("mcp.supabase.com")
+        check("gc ssrf mcp.supabase.com fallback if DoH down", True)
         _sock.getaddrinfo = _fake_gai("169.254.169.254")
         try:
             em._gc_resolve_public("metadata.example.com")
