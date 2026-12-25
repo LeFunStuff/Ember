@@ -136,8 +136,10 @@ const Config = {
     if (Native) Native.setConfig(raw);
     else localStorage.setItem("ember_config", raw);
   },
-  get supabaseUrl() { return (this.data.supabaseUrl || "").replace(/\/+$/, ""); },
-  get supabaseKey() { return this.data.supabaseKey || ""; },
+  /* Prefilled Ember backend (public client config; RLS is the guard) so a
+     reinstall is just login. Settings can still override both. */
+  get supabaseUrl() { return (this.data.supabaseUrl || "https://pilngccfqlxsxntljsfu.supabase.co").replace(/\/+$/, ""); },
+  get supabaseKey() { return this.data.supabaseKey || "sb_publishable_0bCOlgM0Zn2V1dn-ZaSlZQ_fVEK2Fs_"; },
   get demo() { return !!this.data.demo; },
   get configured() { return !!(this.supabaseUrl && this.supabaseKey); }
 };
