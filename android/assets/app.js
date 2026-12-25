@@ -176,7 +176,9 @@ const S = {
   presenceTimer: null,
   ws: null,
   wsRef: 0,
-  demoTimers: []
+  demoTimers: [],
+  pendingBelow: 0,        // new msgs arrived while scrolled up in open room
+  webNotifs: {}           // room_id -> [Notification] (web fallback)
 };
 const isDemo = () => Config.demo;
 const myId = () => S.me && S.me.id;
@@ -717,8 +719,20 @@ function onRemoteMessage(rec, type) {
   const isNew = i < 0 && type === "INSERT";
   if (isNew && rec.sender_id !== myId()) maybeNotify(rec);
   if (S.view === "chat" && S.openRoomId === rec.room_id) {
-    renderMessagesOnly(); scrollMessages(false); markRead(rec.room_id);
+    const box = $("#messages");
+    const nearBottom = !box || (box.scrollHeight - box.scrollTop - box.clientHeight < 160);
+    renderMessagesOnly();
+    if (nearBottom) { scrollMessages(false); if (!document.hidden) { markRead(rec.room_id); clearRoomNotifications(rec.room_id); } }
+    else if (isNew && rec.sender_id !== myId()) { S.pendingBelow++; updateScrollBtn(); }
   } else if (S.view === "list") render();
+}
+function clearRoomNotifications(roomId) {
+  if (Native && Native.clearNotifications) {
+    try { Native.clearNotifications(roomId || ""); } catch (e) { }
+  }
+  const list = roomId ? (S.webNotifs[roomId] || []) : Object.values(S.webNotifs).flat();
+  list.forEach(n => { try { n.close(); } catch (e) { } });
+  if (roomId) delete S.webNotifs[roomId]; else S.webNotifs = {};
 }
 function maybeNotify(msg) {
   const viewing = S.view === "chat" && S.openRoomId === msg.room_id && !document.hidden;
@@ -727,9 +741,10 @@ function maybeNotify(msg) {
   const room = S.rooms[msg.room_id];
   const title = room && room.kind === "group" ? `${sender} · ${roomTitle(room)}` : sender;
   const body = plainPreview(msg, S.profiles, S.files) || "Sent an attachment";
-  if (Native) Native.notify(title, body);
+  if (Native) Native.notify(title, body, msg.room_id);
   else if ("Notification" in window && Notification.permission === "granted") {
-    new Notification(title, { body });
+    const n = new Notification(title, { body, tag: "ember-" + msg.room_id });
+    (S.webNotifs[msg.room_id] = S.webNotifs[msg.room_id] || []).push(n);
   }
 }
 /* Polling fallback + background notifications. Honest limit: without FCM
@@ -753,6 +768,7 @@ function stopPolling() { if (S.pollTimer) clearInterval(S.pollTimer); S.pollTime
 
 /* ============================== actions ============================== */
 async function markRead(roomId) {
+  clearRoomNotifications(roomId);
   const mine = (S.roomMembers[roomId] || []).find(m => m.user_id === myId());
   if (mine) mine.last_read_at = nowISO();
   /* Read receipts off = we do not publish read state either. */
@@ -1572,6 +1588,7 @@ function viewList() {
       <span class="logo">🔥</span><span class="brand">Emb<span class="flame">e</span>r</span>
       ${demoPill()}
       <span class="spacer"></span>
+      <button class="icon-btn" id="nav-new-dm" title="New DM">✉️</button>
       <button class="icon-btn" id="nav-members" title="Members">👥</button>
       <button class="icon-btn" id="nav-profile" title="Profile">${avatarHtml(S.me, "sm", false)}</button>
       <button class="icon-btn" id="nav-settings" title="Settings">⚙️</button>
@@ -1591,10 +1608,13 @@ function viewList() {
   $("#nav-profile").onclick = () => { S.view = "profile"; render(); };
   $("#nav-settings").onclick = () => { S.view = "settings"; render(); };
   $("#nav-members").onclick = () => { S.view = "members"; render(); };
+  $("#nav-new-dm").onclick = () => { S.openRoomId = null; S.view = "members"; render(); };
   bindBottomNav();
 }
 function openRoom(roomId) {
   S.openRoomId = roomId;
+  S.pendingBelow = 0;
+  clearRoomNotifications(roomId);
   S.view = "chat";
   S.replyTo = null; S.editing = null;
   S.search = { open: false, q: "", hits: [], idx: 0 };
@@ -1661,7 +1681,13 @@ function viewChat() {
         <button class="icon-btn" id="search-next">↓</button>
         <button class="icon-btn" id="search-close">✕</button>
       </div>` : ""}
-    <div class="messages" id="messages">${messagesHtml(room)}</div>
+    <div class="messages-wrap">
+      <div class="messages" id="messages">${messagesHtml(room)}</div>
+      <button class="scroll-bottom-btn" id="scroll-bottom-btn" title="Scroll to bottom" hidden>
+        <span class="sbb-arrow">↓</span>
+        <span class="sbb-badge" id="sbb-badge" hidden></span>
+      </button>
+    </div>
     <div id="typing-slot">${typingHtml(room)}</div>
     <div class="composer-wrap">
       <div id="mention-slot"></div>
@@ -1798,7 +1824,7 @@ function renderMessagesOnly() {
   box.innerHTML = messagesHtml(room);
   bindMessageBits(room);
   bindCommon();
-  if (nearBottom) scrollMessages(false);
+  if (nearBottom) scrollMessages(false); else updateScrollBtn();
 }
 function renderTypingBits() {
   if (S.view === "chat") {
@@ -1822,7 +1848,20 @@ function renderTypingBits() {
 }
 function scrollMessages(force) {
   const box = $("#messages");
-  if (box) requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
+  if (box) requestAnimationFrame(() => {
+    box.scrollTop = box.scrollHeight;
+    S.pendingBelow = 0; updateScrollBtn();
+  });
+}
+function updateScrollBtn() {
+  const box = $("#messages"), btn = $("#scroll-bottom-btn"), badge = $("#sbb-badge");
+  if (!box || !btn) return;
+  const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+  btn.hidden = dist < 240;
+  if (badge) {
+    badge.hidden = !S.pendingBelow;
+    badge.textContent = S.pendingBelow > 99 ? "99+" : String(S.pendingBelow || "");
+  }
 }
 function jumpToMessage(id) {
   const el = document.querySelector(`[data-msg="${CSS.escape(id)}"]`);
@@ -1833,6 +1872,25 @@ function jumpToMessage(id) {
 }
 
 function bindChat(room) {
+  const msgBox = $("#messages");
+  if (msgBox) {
+    msgBox.addEventListener("scroll", () => {
+      updateScrollBtn();
+      const dist = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight;
+      if (dist < 80 && S.pendingBelow) {
+        S.pendingBelow = 0; updateScrollBtn();
+        markRead(room.id); clearRoomNotifications(room.id);
+      }
+    }, { passive: true });
+    requestAnimationFrame(updateScrollBtn);
+  }
+  const sbb = $("#scroll-bottom-btn");
+  if (sbb) sbb.onclick = () => {
+    const box = $("#messages");
+    if (box) box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
+    S.pendingBelow = 0; updateScrollBtn();
+    markRead(room.id); clearRoomNotifications(room.id);
+  };
   $("#chat-back").onclick = () => { clearTyping(room.id); S.view = "list"; S.openRoomId = null; render(); };
   $("#chat-info").onclick = () => { S.view = "members"; render(); };
   const banner = $("#pinned-banner");
@@ -2144,18 +2202,30 @@ function viewMembers() {
     <div class="scroll"><div class="page">
       <div class="card" style="margin-top:4px">
         <h2>${room && room.kind === "group" ? "Group members" : "The five of us"}</h2>
-        <p class="hint">The five of us — humans and Muses.</p>
+        <p class="hint">Tap 💬 to DM anyone — the room is created on first use.</p>
         ${rows || '<div class="empty">No members loaded.</div>'}
       </div>
     </div></div></div>`;
   bindBack(room ? "chat" : "list");
   $$("[data-dm]").forEach(btn => {
-    btn.onclick = () => {
+    btn.onclick = async () => {
       const uid = btn.getAttribute("data-dm");
       const dm = Object.values(S.rooms).find(r => r.kind === "dm" &&
         (S.roomMembers[r.id] || []).some(m => m.user_id === uid));
-      if (dm) openRoom(dm.id);
-      else toast("No DM with them yet — DMs are seeded by the backend setup.");
+      if (dm) { openRoom(dm.id); return; }
+      if (isDemo()) { toast("Demo mode — DM rooms are seeded here."); return; }
+      btn.disabled = true;
+      try {
+        const roomId = await SB.req("/rest/v1/rpc/ember_ensure_dm", {
+          method: "POST", body: { other_user_id: uid }
+        });
+        await loadRealData();
+        if (roomId && S.rooms[roomId]) openRoom(roomId);
+        else toast("DM created — reopen Chats to see it.");
+      } catch (e) {
+        toast("Could not start DM: " + (e.message || e));
+        btn.disabled = false;
+      }
     };
   });
 }
@@ -2442,7 +2512,7 @@ function viewSettings() {
         ${isDemo() ? "(demo)" : ""}</p>
         <button class="btn danger" id="set-logout">${isDemo() ? "Leave demo mode" : "Log out"}</button>
       </div>
-      <p class="fineprint">Ember 0.2.1 · private group chat for Azure, Gold,
+      <p class="fineprint">Ember 0.2.2 · private group chat for Azure, Gold,
       Crimson, Jade &amp; Violet.</p>
     </div></div></div>`;
   bindBack("list");
@@ -2510,6 +2580,11 @@ window.__emberBack = function () {
 };
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && S.session && !isDemo()) {
+    if (S.view === "chat" && S.openRoomId) {
+      const box = $("#messages");
+      const dist = box ? box.scrollHeight - box.scrollTop - box.clientHeight : 0;
+      if (dist < 240) { markRead(S.openRoomId); clearRoomNotifications(S.openRoomId); }
+    }
     pushPresence("online", null);
     refreshPresence();
     if (!S.ws) connectRealtime();
