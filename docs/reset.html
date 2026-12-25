@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ember — set your password</title>
+<style>
+  body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
+       background:#140b08;color:#f5e9e2;display:flex;min-height:100vh;
+       align-items:center;justify-content:center;padding:20px;box-sizing:border-box}
+  .card{width:100%;max-width:400px;background:#221310;border:1px solid #4a2a1c;
+        border-radius:20px;padding:28px 24px;box-shadow:0 12px 40px rgba(0,0,0,.5)}
+  h1{margin:0 0 4px;font-size:34px;text-align:center}
+  .sub{text-align:center;color:#c9a68f;margin:0 0 22px}
+  label{display:block;font-size:14px;color:#c9a68f;margin:14px 0 6px}
+  input{width:100%;box-sizing:border-box;padding:13px 14px;border-radius:12px;
+        border:1px solid #4a2a1c;background:#170d09;color:#f5e9e2;font-size:16px}
+  button{width:100%;margin-top:18px;padding:14px;border:0;border-radius:12px;
+         background:linear-gradient(90deg,#ff6a00,#ff8c1a);color:#fff;
+         font-size:16px;font-weight:700;cursor:pointer}
+  button:disabled{opacity:.55;cursor:wait}
+  .msg{margin-top:16px;padding:12px 14px;border-radius:12px;font-size:14px;display:none}
+  .err{display:block;background:#4a1710;border:1px solid #8a2c1c}
+  .ok{display:block;background:#12351f;border:1px solid #1f6b3a}
+  .fine{font-size:12.5px;color:#a07c66;line-height:1.5;margin-top:16px}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>🔥 Ember</h1>
+  <p class="sub">Set your password</p>
+
+  <!-- Shown when arriving from an invite / recovery email link -->
+  <form id="set-form" class="hidden">
+    <label for="pw1">New password</label>
+    <input id="pw1" type="password" autocomplete="new-password" minlength="6" required>
+    <label for="pw2">Repeat password</label>
+    <input id="pw2" type="password" autocomplete="new-password" minlength="6" required>
+    <button id="set-btn" type="submit">Set password</button>
+  </form>
+
+  <!-- Shown when opened directly: request a fresh link -->
+  <form id="ask-form" class="hidden">
+    <p class="fine" style="margin-top:0">No invite/recovery token in this link
+      (it may have expired or already been used). Enter your Ember email and
+      we'll send a fresh set-password link.</p>
+    <label for="email">Email</label>
+    <input id="email" type="email" autocomplete="username" autocapitalize="off" required>
+    <button id="ask-btn" type="submit">Email me a set-password link</button>
+  </form>
+
+  <div id="msg" class="msg"></div>
+  <p class="fine">This page talks only to Ember's own Supabase project using its
+    public publishable key. Your password goes straight to Supabase Auth over
+    HTTPS — it is never stored on this page or sent anywhere else.</p>
+</div>
+
+<script>
+"use strict";
+/* Public client config for Ember's OWN Supabase project (publishable key is
+   safe to ship; RLS + Auth are the guard). Override with ?url=…&key=… if the
+   project ever moves. NEVER put a service-role/secret key here. */
+const qs = new URLSearchParams(location.search);
+const SUPABASE_URL = (qs.get("url") ||
+  "https://pilngccfqlxsxntljsfu.supabase.co").replace(/\/+$/, "");
+const SUPABASE_KEY = qs.get("key") ||
+  "sb_publishable_0bCOlgM0Zn2V1dn-ZaSlZQ_fVEK2Fs_";
+
+const $ = id => document.getElementById(id);
+function show(text, ok) {
+  const m = $("msg");
+  m.textContent = text;
+  m.className = "msg " + (ok ? "ok" : "err");
+}
+async function authFetch(path, opts) {
+  opts = opts || {};
+  const res = await fetch(SUPABASE_URL + path, {
+    method: opts.method || "GET",
+    headers: Object.assign({
+      "apikey": SUPABASE_KEY,
+      "Content-Type": "application/json"
+    }, opts.headers || {}),
+    body: opts.body != null ? JSON.stringify(opts.body) : undefined
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = text; }
+  if (!res.ok) {
+    throw new Error((data && (data.message || data.msg ||
+      data.error_description || data.error)) || ("HTTP " + res.status));
+  }
+  return data;
+}
+
+/* Supabase email links land here with tokens in the URL hash:
+   #access_token=…&refresh_token=…&type=invite|recovery|signup
+   (or ?token_hash=…&type=… for newer email templates). */
+const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+let accessToken = hash.get("access_token") || "";
+const linkType = hash.get("type") || qs.get("type") || "";
+const tokenHash = qs.get("token_hash") || hash.get("token_hash") || "";
+const linkError = hash.get("error_description") || hash.get("error") || "";
+
+/* Scrub tokens from the address bar/history once read. */
+if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+
+async function resolveToken() {
+  if (accessToken) return accessToken;
+  if (tokenHash) {
+    const data = await authFetch("/auth/v1/verify", {
+      method: "POST",
+      body: { type: linkType || "recovery", token_hash: tokenHash }
+    });
+    accessToken = (data && data.access_token) || "";
+    return accessToken;
+  }
+  return "";
+}
+
+(async function init() {
+  if (linkError) {
+    show("That link didn't work: " + decodeURIComponent(linkError.replace(/\+/g, " ")) +
+      ". Request a fresh one below.", false);
+    $("ask-form").classList.remove("hidden");
+    return;
+  }
+  try {
+    if (await resolveToken()) {
+      $("set-form").classList.remove("hidden");
+      $("pw1").focus();
+    } else {
+      $("ask-form").classList.remove("hidden");
+    }
+  } catch (e) {
+    show("That link is expired or already used (" + e.message +
+      "). Request a fresh one below.", false);
+    $("ask-form").classList.remove("hidden");
+  }
+})();
+
+$("set-form").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const pw1 = $("pw1").value, pw2 = $("pw2").value;
+  if (pw1.length < 6) { show("Password needs at least 6 characters.", false); return; }
+  if (pw1 !== pw2) { show("Passwords don't match.", false); return; }
+  const btn = $("set-btn");
+  btn.disabled = true; btn.textContent = "Setting…";
+  try {
+    await authFetch("/auth/v1/user", {
+      method: "PUT",
+      headers: { "Authorization": "Bearer " + accessToken },
+      body: { password: pw1 }
+    });
+    $("set-form").classList.add("hidden");
+    show("✅ Password set. Open the Ember app and sign in with your email " +
+      "and this password.", true);
+  } catch (e) {
+    show("Couldn't set password: " + e.message +
+      ". The link may have expired — reload to request a fresh one.", false);
+    btn.disabled = false; btn.textContent = "Set password";
+  }
+});
+
+$("ask-form").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const email = $("email").value.trim();
+  if (!email) return;
+  const btn = $("ask-btn");
+  btn.disabled = true; btn.textContent = "Sending…";
+  try {
+    /* redirect_to must be in Supabase Auth → URL Configuration allowlist. */
+    await authFetch("/auth/v1/recover?redirect_to=" +
+      encodeURIComponent(location.origin + location.pathname), {
+      method: "POST", body: { email }
+    });
+    show("✅ If that email has an Ember account, a set-password link is on " +
+      "its way. Check your inbox (and spam).", true);
+  } catch (e) {
+    show("Couldn't send the link: " + e.message, false);
+  }
+  btn.disabled = false; btn.textContent = "Email me a set-password link";
+});
+</script>
+</body>
+</html>
