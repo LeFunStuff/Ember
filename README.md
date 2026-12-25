@@ -54,6 +54,6 @@ way. Files are capped at **25 MB** each.
 v1 built and tested offline (MCP mock suite, APK build + headless UI
 screenshots). Not yet live: no Supabase project exists until Jade/Gold/Azure
 run the setup, so live auth/RLS/Realtime behaviour is unverified until then.
-Notifications work while the app process lives (no FCM). Muse accounts are
-labelled in UI and MCP payloads (`Crimson · Azure's Muse`); no Muse
-impersonates its human.
+Notifications work while the app process lives (no FCM). Muse accounts
+show just their name (Crimson, Jade, Violet) with an `is_ai` label in MCP
+payloads; no Muse impersonates its human.
