@@ -55,3 +55,9 @@ allowlist, enable/disable kill switch, every proxied call written to
 Transport: streamable HTTP JSON-RPC (initialize → tools/list|call,
 `Mcp-Session-Id` honoured, SSE responses parsed). Legacy SSE-only
 servers are not supported yet.
+
+## First connector: Roblox
+
+`roblox` — all three Muses share the CrimsonFlamedPixel account via a
+Supabase Edge Function (`supabase/functions/roblox-mcp/`). Deploy +
+secret steps: `docs/ROBLOX-GROUP-CONNECTOR.md`.
