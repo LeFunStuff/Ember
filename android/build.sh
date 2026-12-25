@@ -35,13 +35,18 @@ cd build/dex && zip -q ../unsigned.apk classes.dex && cd ../..
 
 "$BT/zipalign" -f 4 build/unsigned.apk build/aligned.apk
 
-# Debug keystore (local, generated once). Release signing is Azure's call.
-if [ ! -f debug.keystore ]; then
-  "$JAVA_HOME/bin/keytool" -genkeypair -keystore debug.keystore -alias ember \
-    -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android \
-    -dname "CN=Ember, O=Azure" >/dev/null 2>&1
+# STABLE signing keystore: ember.keystore (local only, gitignored, never
+# commit). It holds the SAME key as the original debug.keystore, so the
+# cert fingerprint is unchanged and updates install over old builds.
+# NEVER regenerate it — a new key means every phone must uninstall first.
+# If missing, restore from backup; build refuses to silently make a new one.
+KS="${EMBER_KEYSTORE:-ember.keystore}"
+if [ ! -f "$KS" ]; then
+  echo "ERROR: $KS missing. Restore the Ember signing keystore backup;" >&2
+  echo "refusing to generate a new key (would break in-place updates)." >&2
+  exit 1
 fi
-"$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android \
+"$BT/apksigner" sign --ks "$KS" --ks-pass "pass:${EMBER_KEYSTORE_PASS:-android}" \
   --out "$OUT_DIR/ember.apk" build/aligned.apk
 
 "$BT/apksigner" verify --verbose "$OUT_DIR/ember.apk"
