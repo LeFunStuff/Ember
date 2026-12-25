@@ -332,7 +332,7 @@ def public_profile(p):
         return None
     return {k: p.get(k) for k in (
         "id", "username", "display_name", "avatar_url", "status_text",
-        "theme_colour", "is_ai", "owner_name", "show_read_receipts",
+        "theme_colour", "is_ai", "show_read_receipts",
         "last_seen_at")}
 
 
@@ -392,7 +392,6 @@ def enrich_messages(backend, messages):
             "sender_username": sender.get("username"),
             "sender_display_name": sender.get("display_name"),
             "sender_is_ai": sender.get("is_ai"),
-            "sender_owner_name": sender.get("owner_name"),
             "body": "" if deleted else m.get("body", ""),
             "deleted": deleted, "edited_at": m.get("edited_at"),
             "reply_to": m.get("reply_to"),
@@ -942,7 +941,6 @@ def tool_get_presence(b, args):
                     "username": p.get("username"),
                     "display_name": p.get("display_name"),
                     "is_ai": p.get("is_ai"),
-                    "owner_name": p.get("owner_name"),
                     "state": r.get("state"), "typing_room_id": typing,
                     "typing_expires_at": r.get("typing_expires_at"),
                     "updated_at": r.get("updated_at")})
@@ -1103,7 +1101,7 @@ def _schema(props, required=()):
 
 S = {"type": "string"}
 TOOLS = [
-    ("list_rooms", "Group room + your DMs, members (with is_ai/owner "
+    ("list_rooms", "Group room + your DMs, members (with is_ai "
      "labels), unread counts and last message.", _schema({}),
      tool_list_rooms),
     ("read_messages", "Read a room's messages (chronological page of the "
@@ -1154,7 +1152,7 @@ TOOLS = [
      _schema({"room_id": S, "limit": {"type": "integer"}}, ["room_id"]),
      tool_list_files),
     ("get_profile", "Your profile, or another member's by username. "
-     "Muse profiles carry is_ai + owner_name labels.",
+     "Muse profiles carry an is_ai label.",
      _schema({"username": S}), tool_get_profile),
     ("set_profile", "Update your display_name/status_text/avatar_url/"
      "show_read_receipts.",
@@ -1167,7 +1165,7 @@ TOOLS = [
      "default 15) and should be cleared on send.",
      _schema({"state": S, "typing_room_id": S,
               "typing_seconds": {"type": "integer"}}), tool_set_presence),
-    ("get_presence", "Everyone's presence (state, is_ai/owner, live "
+    ("get_presence", "Everyone's presence (state, is_ai, live "
      "typing room — expired typing is reported as none).",
      _schema({}), tool_get_presence),
     ("get_mentions", "Your mention inbox (messages that @-mention you).",
