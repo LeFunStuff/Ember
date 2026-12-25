@@ -1245,7 +1245,8 @@ GC_BLOCKED_HOSTS = ("localhost", "metadata.google.internal",
 GC_PROXY_FAKE_NET = ipaddress.ip_network("198.18.0.0/15")
 # Known public PaaS suffixes allowed if DoH is unreachable (still
 # https + public hostname; never IP literals / private names).
-GC_DOH_FALLBACK_SUFFIXES = (".supabase.co", ".supabase.in")
+GC_DOH_FALLBACK_SUFFIXES = (".supabase.co", ".supabase.in",
+                            ".supabase.com")
 
 
 def _gc_check_url(url):
