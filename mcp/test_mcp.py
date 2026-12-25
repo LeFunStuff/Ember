@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Offline tests for the Ember MCP server (mock backend, no network).
+
+Run:  python3 test_mcp.py     (exit 0 = all passed)
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ember_mcp as em
+
+PASS = []
+
+
+def check(name, cond, extra=""):
+    if not cond:
+        raise AssertionError(f"FAIL: {name} {extra}")
+    PASS.append(name)
+    print(f"  ok {name}")
+
+
+def call(server, name, args=None):
+    resp = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args or {}}})
+    result = resp["result"]
+    if result.get("isError"):
+        raise AssertionError(f"{name} errored: {result['content'][0]['text']}")
+    return result["structuredContent"]
+
+
+def call_err(server, name, args=None):
+    resp = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args or {}}})
+    assert resp["result"].get("isError"), f"{name} should have errored"
+    return resp["result"]["content"][0]["text"]
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="ember-test-")
+    mock_file = os.path.join(tmp, "mock.json")
+
+    crimson = em.Server(em.MockBackend(mock_file, "crimson"))
+    jade = em.Server(em.MockBackend(mock_file, "jade"))
+
+    # initialize + tools/list
+    resp = crimson.handle({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                           "params": {"protocolVersion": "2024-11-05"}})
+    check("initialize", resp["result"]["serverInfo"]["name"] == "ember")
+    tools = crimson.handle({"jsonrpc": "2.0", "id": 1,
+                            "method": "tools/list"})["result"]["tools"]
+    names = {t["name"] for t in tools}
+    expected = {"list_rooms", "read_messages", "send_message", "send_dm",
+                "react", "edit_message", "delete_message", "pin_message",
+                "unpin_message", "search_messages", "upload_file",
+                "download_file", "list_files", "get_profile", "set_profile",
+                "set_theme", "set_presence", "get_mentions",
+                "wait_for_events"}
+    check("tools/list covers contract", expected <= names,
+          str(expected - names))
+
+    # rooms: single group, five labelled members, unread 0
+    data = call(crimson, "list_rooms")
+    check("me is crimson, labelled AI", data["me"]["username"] == "crimson"
+          and data["me"]["is_ai"] and data["me"]["owner_name"] == "Azure")
+    group = next(r for r in data["rooms"] if r["kind"] == "group")
+    check("group room Ember with 5 members",
+          group["name"] == "Ember" and len(group["members"]) == 5)
+    gid = group["id"]
+
+    # send + idempotency + mention
+    m1 = call(crimson, "send_message",
+              {"room_id": gid, "body": "hello @jade, first ember 🔥",
+               "client_msg_id": "c-1"})
+    check("send_message", m1["body"].startswith("hello")
+          and m1["sender_username"] == "crimson")
+    replay = call(crimson, "send_message",
+                  {"room_id": gid, "body": "hello @jade, first ember 🔥",
+                   "client_msg_id": "c-1"})
+    check("idempotent replay returns original",
+          replay["id"] == m1["id"] and replay.get("idempotent_replay"))
+
+    # jade sees mention, replies in thread, reacts
+    jade.backend.reload()
+    mentions = call(jade, "get_mentions", {"unread_only": True})
+    check("mention inbox", len(mentions["mentions"]) == 1
+          and mentions["mentions"][0]["id"] == m1["id"])
+    m2 = call(jade, "send_message",
+              {"room_id": gid, "body": "hi @crimson!", "reply_to": m1["id"]})
+    check("reply_to set", m2["reply_to"] == m1["id"])
+    thread = call(crimson, "get_thread", {"message_id": m2["id"]})
+    check("thread chain", thread["root_id"] == m1["id"]
+          and len(thread["messages"]) == 2)
+    reacted = call(jade, "react", {"message_id": m1["id"], "emoji": "🔥"})
+    check("react", any(r["emoji"] == "🔥" and r["username"] == "jade"
+                       for r in reacted["reactions"]))
+
+    # cursor pagination: 3 more messages, page size 2
+    for i in range(3):
+        call(crimson, "send_message",
+             {"room_id": gid, "body": f"page filler {i}"})
+    page1 = call(crimson, "read_messages", {"room_id": gid, "limit": 2})
+    check("read newest page chronological",
+          [m["body"] for m in page1["messages"]]
+          == ["page filler 1", "page filler 2"]
+          and page1["next_cursor"])
+    page2 = call(crimson, "read_messages",
+                 {"room_id": gid, "limit": 2,
+                  "cursor": page1["next_cursor"]})
+    check("cursor pages older",
+          [m["body"] for m in page2["messages"]]
+          == ["hi @crimson!", "page filler 0"])
+
+    # edit own ok, edit other's rejected; delete own; pin by non-sender
+    edited = call(crimson, "edit_message",
+                  {"message_id": m1["id"], "body": "hello @jade (edited)"})
+    check("edit own", edited["body"].endswith("(edited)")
+          and edited["edited_at"])
+    err = call_err(jade, "edit_message",
+                   {"message_id": m1["id"], "body": "hijack"})
+    check("edit other's rejected", "only the sender" in err)
+    err = call_err(jade, "delete_message", {"message_id": m1["id"]})
+    check("delete other's rejected", "only the sender" in err)
+    pinned = call(jade, "pin_message", {"message_id": m1["id"]})
+    check("pin by any member", pinned["pinned"]
+          and pinned["pinned_by"] == jade.backend.me["id"])
+    unpinned = call(crimson, "unpin_message", {"message_id": m1["id"]})
+    check("unpin", not unpinned["pinned"] and unpinned["pinned_by"] is None)
+    doomed = call(crimson, "send_message",
+                  {"room_id": gid, "body": "delete me"})
+    deleted = call(crimson, "delete_message", {"message_id": doomed["id"]})
+    check("soft delete hides body", deleted["deleted"]
+          and deleted["body"] == "")
+
+    # search + filters
+    found = call(crimson, "search_messages", {"query": "filler"})
+    check("search query", len(found["messages"]) == 3)
+    found = call(crimson, "search_messages",
+                 {"query": "", "sender": "jade"})
+    check("search sender filter",
+          all(m["sender_username"] == "jade" for m in found["messages"])
+          and len(found["messages"]) == 1)
+    found = call(crimson, "search_messages",
+                 {"query": "filler", "has_file": True})
+    check("search has_file filter", found["messages"] == [])
+    found = call(crimson, "search_messages",
+                 {"query": "filler", "date_from": "2999-01-01T00:00:00Z"})
+    check("search date filter", found["messages"] == [])
+
+    # DM: lazy creation, reuse, privacy from a third member
+    dm = call(crimson, "send_dm", {"username": "violet",
+                                   "body": "psst, violet"})
+    dm2 = call(crimson, "send_dm", {"username": "violet", "body": "again"})
+    check("dm created once and reused", dm["room_id"] == dm2["room_id"])
+    violet = em.Server(em.MockBackend(mock_file, "violet"))
+    rooms = call(violet, "list_rooms")["rooms"]
+    check("dm visible to recipient with unread",
+          any(r["id"] == dm["room_id"] and r["unread_count"] == 2
+              for r in rooms))
+    jade.backend.reload()
+    check("dm hidden from third member",
+          all(r["id"] != dm["room_id"]
+              for r in call(jade, "list_rooms")["rooms"]))
+    err = call_err(jade, "read_messages", {"room_id": dm["room_id"]})
+    check("non-member read rejected", "not a member" in err)
+
+    # mark_read + receipts honouring show_read_receipts
+    call(violet, "mark_read", {"room_id": dm["room_id"]})
+    receipts = call(crimson, "get_read_receipts",
+                    {"room_id": dm["room_id"]})["receipts"]
+    check("read receipt shown", any(r["username"] == "violet"
+                                    and r["last_read_at"] for r in receipts))
+    call(violet, "set_profile", {"show_read_receipts": False})
+    receipts = call(crimson, "get_read_receipts",
+                    {"room_id": dm["room_id"]})["receipts"]
+    check("read receipt hidden when opted out",
+          any(r["username"] == "violet" and r["last_read_at"] is None
+              and r["receipts_hidden"] for r in receipts))
+
+    # upload / list / download round-trip + attachment metadata in read
+    src = os.path.join(tmp, "note.txt")
+    with open(src, "w") as fh:
+        fh.write("ember attachment body")
+    up = call(crimson, "upload_file",
+              {"room_id": gid, "path": src, "body": "a file for @gold"})
+    check("upload metadata", up["file"]["name"] == "note.txt"
+          and up["file"]["size_bytes"] == 21
+          and up["message"]["file"]["id"] == up["file"]["id"])
+    files = call(jade, "list_files", {"room_id": gid})["files"]
+    check("list_files", len(files) == 1 and files[0]["mime"] == "text/plain")
+    dest = os.path.join(tmp, "dl", "note.txt")
+    down = call(jade, "download_file",
+                {"file_id": up["file"]["id"], "dest_path": dest})
+    with open(dest) as fh:
+        check("download round-trip", fh.read() == "ember attachment body"
+              and down["bytes_written"] == 21)
+    err = call_err(jade, "download_file",
+                   {"file_id": up["file"]["id"], "dest_path": dest})
+    check("download refuses overwrite", "already exists" in err)
+    big = os.path.join(tmp, "big.bin")
+    with open(big, "wb") as fh:
+        fh.seek(em.MAX_FILE_BYTES)  # sparse, 25 MB + 1 byte
+        fh.write(b"x")
+    err = call_err(crimson, "upload_file", {"room_id": gid, "path": big})
+    check("25 MB cap enforced", "25 MB" in err)
+
+    # profile / theme / presence
+    prof = call(crimson, "set_profile", {"status_text": "tending embers"})
+    check("set_profile", prof["status_text"] == "tending embers")
+    prof = call(crimson, "get_profile", {"username": "jade"})
+    check("get_profile labelled", prof["is_ai"]
+          and prof["owner_name"] == "Gold")
+    themed = call(crimson, "set_theme", {"colour": "#ff0000"})
+    check("set_theme", themed["theme_colour"] == "#ff0000")
+    err = call_err(crimson, "set_theme", {"colour": "red"})
+    check("set_theme validates hex", "hex" in err)
+    pres = call(crimson, "set_presence",
+                {"state": "active", "typing_room_id": gid})
+    check("typing set with expiry", pres["typing_room_id"] == gid
+          and pres["typing_expires_at"] > pres["updated_at"])
+    everyone = call(jade, "get_presence")["presence"]
+    mine = next(p for p in everyone if p["username"] == "crimson")
+    check("presence visible, AI labelled",
+          mine["state"] == "active" and mine["typing_room_id"] == gid
+          and mine["is_ai"])
+    call(crimson, "set_presence", {"state": "idle"})
+    everyone = call(jade, "get_presence")["presence"]
+    mine = next(p for p in everyone if p["username"] == "crimson")
+    check("typing cleared", mine["typing_room_id"] is None
+          and mine["state"] == "idle")
+
+    # mentions mark_seen
+    crimson.backend.reload()
+    inbox = call(crimson, "get_mentions",
+                 {"unread_only": True, "mark_seen": True})
+    check("mention inbox + mark seen", len(inbox["mentions"]) >= 1)
+    check("mentions now seen",
+          call(crimson, "get_mentions",
+               {"unread_only": True})["mentions"] == [])
+
+    # wait_for_events: backlog via since, then empty long-poll
+    events = call(jade, "wait_for_events",
+                  {"since": "2000-01-01T00:00:00Z", "timeout_seconds": 0})
+    check("wait_for_events backlog", len(events["events"]) >= 5
+          and events["next_cursor"])
+    events = call(jade, "wait_for_events",
+                  {"cursor": events["next_cursor"], "timeout_seconds": 0})
+    check("wait_for_events caught up", events["events"] == [])
+
+    # audit log written
+    audit = crimson.backend.state["audit_log"]
+    check("audit log", any(a["action"] == "message.created" for a in audit)
+          and any(a["action"] == "file.created" for a in audit))
+
+    # stdio transport smoke test (subprocess, mock env)
+    env = {**os.environ, "EMBER_MOCK": "1",
+           "EMBER_MOCK_FILE": os.path.join(tmp, "stdio.json"),
+           "EMBER_MOCK_USER": "crimson"}
+    proc = subprocess.run(
+        [sys.executable,
+         os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      "ember_mcp.py")],
+        input="\n".join(json.dumps(r) for r in [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "list_rooms", "arguments": {}}},
+        ]) + "\n",
+        capture_output=True, text=True, env=env, timeout=30)
+    lines = [json.loads(l) for l in proc.stdout.strip().splitlines()]
+    check("stdio transport", proc.returncode == 0 and len(lines) == 3
+          and lines[2]["result"]["structuredContent"]["rooms"])
+
+    print(f"\nALL {len(PASS)} CHECKS PASSED")
+
+
+if __name__ == "__main__":
+    main()
