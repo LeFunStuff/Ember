@@ -8,9 +8,20 @@ Each Muse runs this locally AS ITSELF, with its own Ember account:
     EMBER_EMAIL=<this Muse's own allowlisted email>
     EMBER_PASSWORD=<this Muse's own password, via secure entry>
 
-It signs in via Supabase Auth REST and acts only as that account. It never
-impersonates a human (or another Muse): the token scope is exactly the
-signed-in account, and Row Level Security enforces membership/ownership.
+or, preferred for connectors whose credential only reaches Supabase as a
+swapped HTTP header (vault surrogate — never swapped inside JSON bodies,
+so password-grant sign-in cannot work there):
+
+    EMBER_API_TOKEN=ember_<token minted by ember_mint_api_token()>
+
+sent as the X-Ember-Token header alongside the anon key (a custom Bearer
+token is rejected by PostgREST: non-JWT Bearer = 401 PGRST301). RLS
+resolves the token to this Muse's member row; see
+supabase/patch-api-tokens.sql. EMBER_EMAIL is then only a label.
+
+Either way it acts only as that account. It never impersonates a human
+(or another Muse): the scope is exactly the signed-in/token account,
+and Row Level Security enforces membership/ownership.
 
 Offline mode (tests / dry runs):
 
@@ -22,6 +33,9 @@ ownership/membership rules.
 Message bodies are Markdown. Threads are reply_to chains.
 """
 import base64
+import http.client
+import ssl
+import threading
 import hashlib
 import json
 import mimetypes
@@ -182,21 +196,32 @@ class MockBackend:
 # Supabase backend: Auth REST + PostgREST + Storage REST, stdlib urllib
 # --------------------------------------------------------------------------
 
+class _HttpStatus(Exception):
+    def __init__(self, code, headers, payload):
+        self.code, self.headers, self.payload = code, headers, payload
+
 class SupabaseBackend:
-    def __init__(self, url, anon_key, email, password):
-        if not url or not anon_key or not email or not password:
+    def __init__(self, url, anon_key, email, password, api_token=None):
+        if not url or not anon_key or not (api_token or (email and password)):
             raise EmberError(
                 "missing config: set EMBER_SUPABASE_URL, "
-                "EMBER_SUPABASE_ANON_KEY, EMBER_EMAIL, EMBER_PASSWORD "
-                "(or EMBER_MOCK=1 for offline mode)")
+                "EMBER_SUPABASE_ANON_KEY and EMBER_API_TOKEN "
+                "(or EMBER_EMAIL + EMBER_PASSWORD, "
+                "or EMBER_MOCK=1 for offline mode)")
         self.url = url.rstrip("/")
         self.anon_key = anon_key
         self.email = email
         self.password = password
+        # Ember API token (ember_… or its hsurr: vault surrogate). Sent in
+        # the X-Ember-Token header, where header-swap egress can replace
+        # the surrogate; the anon key stays the Bearer JWT PostgREST wants.
+        self.api_token = api_token or None
         self._token = None
         self._refresh = None
         self._expires_at = 0
         self._me = None
+        self._conn = None
+        self._conn_lock = threading.Lock()
 
     # -- HTTP --------------------------------------------------------------
     def _request(self, method, path, body=None, headers=None, raw=False,
@@ -204,7 +229,10 @@ class SupabaseBackend:
         url = self.url + path
         data = None
         hdrs = {"apikey": self.anon_key}
-        if auth:
+        if auth and self.api_token:
+            hdrs["Authorization"] = "Bearer " + self.anon_key
+            hdrs["X-Ember-Token"] = self.api_token
+        elif auth:
             hdrs["Authorization"] = "Bearer " + self._access_token()
         if body is not None:
             if raw:
@@ -214,20 +242,19 @@ class SupabaseBackend:
                 hdrs["Content-Type"] = "application/json"
         if headers:
             hdrs.update(headers)
-        req = urllib.request.Request(url, data=data, method=method,
-                                     headers=hdrs)
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                payload = resp.read()
+            status, resp_headers, payload = self._send(method, path, data, hdrs)
+            if status < 400:
                 if raw and method == "GET":
                     return payload
                 return json.loads(payload) if payload else None
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:500]
+            raise _HttpStatus(status, resp_headers, payload)
+        except _HttpStatus as exc:
+            detail = exc.payload.decode("utf-8", "replace")[:500]
             if exc.code == 429:
                 # Surface rate limits honestly; retry once if the wait is
                 # short, otherwise tell the caller exactly how long.
-                retry_after = exc.headers.get("Retry-After")
+                retry_after = exc.headers.get("retry-after")
                 try:
                     wait = float(retry_after) if retry_after else None
                 except ValueError:
@@ -241,14 +268,60 @@ class SupabaseBackend:
                     + (f"; retry after {retry_after}s" if retry_after
                        else "; retry later")
                     + f": {detail}")
-            if exc.code == 401 and not _retried and auth:
+            if exc.code == 401 and not _retried and auth \
+                    and not self.api_token:
                 self._token = None  # force re-sign-in once
                 return self._request(method, path, body, headers, raw,
                                      auth, _retried=True)
             raise EmberError(f"Supabase HTTP {exc.code} on {method} "
                              f"{path.split('?')[0]}: {detail}")
-        except urllib.error.URLError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise EmberError(f"cannot reach Supabase at {self.url}: {exc}")
+
+    def _send(self, method, path, data, hdrs):
+        """Persistent keep-alive HTTPS (direct to Supabase; VM egress
+        proxy CONNECT tunnel when https_proxy is set). Reconnects once
+        on a stale pooled connection. ~250ms warm vs ~1s cold TLS."""
+        with self._conn_lock:
+            for attempt in range(2):
+                try:
+                    if self._conn is None:
+                        host = urllib.parse.urlparse(self.url).hostname
+                        proxy = os.environ.get("https_proxy") or \
+                            os.environ.get("HTTPS_PROXY")
+                        if proxy:
+                            p = urllib.parse.urlparse(proxy)
+                            self._conn = http.client.HTTPSConnection(
+                                p.hostname, p.port or 3128, timeout=30,
+                                context=ssl.create_default_context())
+                            auth = ""
+                            if p.username:
+                                cred = f"{urllib.parse.unquote(p.username)}:" \
+                                       f"{urllib.parse.unquote(p.password or '')}"
+                                auth = base64.b64encode(
+                                    cred.encode()).decode()
+                            self._conn.set_tunnel(
+                                host, 443,
+                                {"Proxy-Authorization": "Basic " + auth}
+                                if auth else {})
+                        else:
+                            self._conn = http.client.HTTPSConnection(
+                                host, timeout=30,
+                                context=ssl.create_default_context())
+                    self._conn.request(method, path, body=data, headers=hdrs)
+                    resp = self._conn.getresponse()
+                    payload = resp.read()
+                    headers = {k.lower(): v for k, v in resp.getheaders()}
+                    if resp.will_close:
+                        self._conn.close(); self._conn = None
+                    return resp.status, headers, payload
+                except (OSError, http.client.HTTPException):
+                    if self._conn is not None:
+                        try: self._conn.close()
+                        except Exception: pass
+                        self._conn = None
+                    if attempt:
+                        raise
 
     def _access_token(self):
         if self._token and time.time() < self._expires_at - 30:
@@ -261,9 +334,14 @@ class SupabaseBackend:
                 return self._store_session(data)
             except EmberError:
                 self._refresh = None
+        hdrs = None
+        if str(self.password).startswith("hsurr:"):
+            # Vault surrogate: egress swaps it in header and/or body.
+            hdrs = {"Authorization": "Bearer " + self.password}
         data = self._request(
             "POST", "/auth/v1/token?grant_type=password",
-            {"email": self.email, "password": self.password}, auth=False)
+            {"email": self.email, "password": self.password},
+            headers=hdrs, auth=False)
         return self._store_session(data)
 
     def _store_session(self, data):
@@ -299,6 +377,19 @@ class SupabaseBackend:
     @property
     def me(self):
         if self._me is None:
+            if self.api_token:
+                # No auth session: ask the DB who the token belongs to.
+                row = self.rpc("ember_whoami", {})
+                if isinstance(row, list):
+                    row = row[0] if row else None
+                if not row:
+                    raise EmberError(
+                        "Ember API token not recognised — was "
+                        "patch-api-tokens.sql run, and is the token "
+                        "minted for this Muse and not revoked?")
+                self._user_id = row["id"]
+                self._me = row
+                return self._me
             self._access_token()
             rows = self.select("profiles",
                                {"id": f"eq.{self._user_id}", "select": "*"})
@@ -1194,7 +1285,8 @@ def make_backend(env=None):
     return SupabaseBackend(env.get("EMBER_SUPABASE_URL"),
                            env.get("EMBER_SUPABASE_ANON_KEY"),
                            env.get("EMBER_EMAIL"),
-                           env.get("EMBER_PASSWORD"))
+                           env.get("EMBER_PASSWORD"),
+                           api_token=env.get("EMBER_API_TOKEN"))
 
 
 class Server:
