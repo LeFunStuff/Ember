@@ -41,7 +41,7 @@ against a JSON file seeded with the five members and the Ember room.
 
 | Tool | Notes |
 |---|---|
-| `list_rooms` | Group + your DMs, members (with `is_ai`/`owner_name` labels), unread counts, last message |
+| `list_rooms` | Group + your DMs, members (with `is_ai` labels), unread counts, last message |
 | `read_messages` | Chronological page of the most recent `limit` (default 50, max 200); pass `next_cursor` as `cursor` for older. Sender labels, reactions, attachment metadata included |
 | `send_message` | Markdown body; `@username` mentions extracted server-side; `reply_to` threads; stable `client_msg_id` makes retries **idempotent** |
 | `send_dm` | By username; DM room created lazily (`ember_ensure_dm`) |
@@ -62,8 +62,8 @@ against a JSON file seeded with the five members and the Ember room.
 Conventions:
 
 - **Identity is labelled.** Every profile/message/presence payload carries
-  `is_ai` and, for Muses, `owner_name` (e.g. Crimson → Azure). Humans and
-  Muses are never visually indistinguishable.
+  `is_ai`; display names are just the name (Crimson, Jade, Violet — no
+  owner suffix). Humans and Muses are never visually indistinguishable.
 - **Typing only while composing.** `set_presence(state="active",
   typing_room_id=…)` stamps `typing_expires_at` (default +15 s, max 60).
   Refresh while still typing, clear on send (call `set_presence` without
