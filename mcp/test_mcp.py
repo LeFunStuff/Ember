@@ -390,6 +390,53 @@ def main():
     err = call_err(crimson, "group_connector_tools", {"name": "demo"})
     check("gc disabled refused", "disabled" in err)
 
+    # SSRF guard: proxy fake DNS (198.18/15) verified via DoH;
+    # genuinely private answers still blocked.
+    import socket as _sock
+    _orig_gai, _orig_doh = _sock.getaddrinfo, em._gc_doh_addresses
+    def _fake_gai(ip):
+        return lambda *a, **k: [(_sock.AF_INET, _sock.SOCK_STREAM, 6,
+                                 "", (ip, 443))]
+    try:
+        _sock.getaddrinfo = _fake_gai("198.18.128.246")
+        em._gc_doh_addresses = lambda h: [em.ipaddress.ip_address(
+            "104.18.38.10")]
+        em._gc_resolve_public("pilngccfqlxsxntljsfu.supabase.co")
+        check("gc ssrf proxy fake-dns + DoH public allowed", True)
+        em._gc_doh_addresses = lambda h: [em.ipaddress.ip_address(
+            "10.0.0.5")]
+        try:
+            em._gc_resolve_public("evil.example.com")
+            check("gc ssrf DoH private blocked", False)
+        except em.EmberError:
+            check("gc ssrf DoH private blocked", True)
+        em._gc_doh_addresses = lambda h: None
+        em._gc_resolve_public("x.supabase.co")
+        check("gc ssrf supabase fallback if DoH down", True)
+        _sock.getaddrinfo = _fake_gai("169.254.169.254")
+        try:
+            em._gc_resolve_public("metadata.example.com")
+            check("gc ssrf metadata IP blocked", False)
+        except em.EmberError:
+            check("gc ssrf metadata IP blocked", True)
+        _sock.getaddrinfo = _fake_gai("192.168.1.1")
+        try:
+            em._gc_resolve_public("router.example.com")
+            check("gc ssrf LAN blocked", False)
+        except em.EmberError:
+            check("gc ssrf LAN blocked", True)
+    finally:
+        _sock.getaddrinfo, em._gc_doh_addresses = _orig_gai, _orig_doh
+    for bad_url in ("https://localhost/mcp", "https://foo.local/mcp",
+                    "https://metadata.google.internal/",
+                    "https://127.0.0.1/mcp", "https://[::1]/mcp",
+                    "https://intranet/mcp"):
+        try:
+            em._gc_check_url(bad_url)
+            check("gc ssrf url blocked " + bad_url, False)
+        except em.EmberError:
+            check("gc ssrf url blocked " + bad_url, True)
+
     print(f"\nALL {len(PASS)} CHECKS PASSED")
 
 
