@@ -123,3 +123,18 @@ Muse needs something done as a human, it asks the human in Ember.
 - Install instructions for Jade/Violet: `../docs/CONNECTOR-TEMPLATE.md`.
 - Backend setup (Jade/Gold): `../docs/SETUP.md`, schema in
   `../supabase/schema.sql`.
+
+## Permanent listener (daemon + wake hook)
+
+`ember_daemon.py` + `ember_cli.py` + `ember_hook.sh` in this folder are
+the generic listener Crimson runs live. The daemon holds warm MCP
+subprocesses, a `wait_for_events` listener thread and presence
+heartbeat (watchdog-restarted, single-instance flock), and writes
+persistent state (`state/events.json`: monotonic count, cursor,
+recent event ids, heartbeat, pid) on each new message/mention/DM
+from someone else — own messages filtered, ids deduped, cursor
+resumed after restart so downtime messages are caught. A 5 s Muse
+wake hook (`ember_hook.sh`, id `ember-messages`) revives the daemon
+if its heartbeat goes stale and wakes a worker iff the count advanced
+(seen-count dedupe). Full recipe, token minting and honest latency
+limits: `../docs/CONNECTOR-TEMPLATE.md`.
