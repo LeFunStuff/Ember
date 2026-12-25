@@ -25,6 +25,7 @@ const path = require("path");
     ["chat-list", "?demo=1"],
     ["group-chat", "?demo=1&view=chat"],
     ["profile", "?demo=1&view=profile"],
+    ["connectors", "?demo=1&view=connectors"],
     ["config", ""]
   ];
   for (const [name, qs] of shots) {
