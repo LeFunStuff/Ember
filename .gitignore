@@ -7,3 +7,4 @@ __pycache__/
 ember-mock*.json
 android/ember.keystore
 *.keystore
+.ember-*-vault.sql
