@@ -4,7 +4,35 @@ Azure/Gold configure a custom MCP server **once** in Ember; Crimson,
 Jade and Violet all use it through their single Ember MCP connection.
 No per-Muse connector setup.
 
-## Deploy (one manual step)
+## Fast path (next custom MCP: ~3 min, was ~25)
+
+One-time: install Supabase CLI + `supabase login` (org owner/admin, or
+perms granted — the Roblox setup's secret-perms block is the thing this
+avoids repeating). Then, per connector:
+
+```bash
+python3 tools/group-connector.py new <name> --host api.example.com [--bearer]
+# optional: add named tools in supabase/functions/<name>-mcp/index.ts TOOLS
+python3 tools/group-connector.py ship <name>
+#   = deploy function + set both secrets (upstream key via env/getpass,
+#     gateway generated) + propose_group_connector + write vault SQL file
+python3 tools/group-connector.py check <name>   # health + tools + listing
+```
+
+Remaining human steps, by design: **approve** the proposal (Azure/Gold)
+and **paste the generated vault SQL** once (0600 gitignored file, delete
+after). Secrets never in chat/git/argv. No CLI? `ship` prints a checklist
+with exact Dashboard links instead. Template:
+`tools/templates/rest-mcp-index.ts` (generic `request` tool reaching
+every endpoint the key allows + gateway auth); tests
+`tools/test_group_connector.py`.
+
+Steps: before ~9 manual (write, paste-deploy, 2 secrets, propose,
+approve, vault SQL, perms, test) → after 2 commands + approve + 1 paste.
+Existing public MCP server? Skip `new`/`ship` deploy: propose its https
+URL directly, approve, set vault secret if it needs one.
+
+## Deploy (one manual step, already done for Ember)
 
 Supabase Dashboard → SQL Editor → paste
 `supabase/patch-group-connectors.sql` → Run. Until then the tools
