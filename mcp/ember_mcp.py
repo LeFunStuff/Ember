@@ -1323,6 +1323,19 @@ def _gc_audit(b, connector, action, tool_name, ok, detail=""):
         pass  # audit must never break the call it records
 
 
+
+def _gc_announce(b, body, dedupe_id):
+    """Announce in the Ember group room (approval appears in chat).
+    Deterministic client_msg_id dedupes against the SQL trigger/app."""
+    try:
+        rooms = b.state["rooms"] if isinstance(b, MockBackend) else \
+            b.select("rooms", {"kind": "eq.group", "select": "id"})
+        group = next((r for r in rooms if r.get("kind") == "group"), None)
+        if group:
+            _send(b, group["id"], body, client_msg_id=dedupe_id)
+    except Exception:
+        pass  # announcement must never break the connector action
+
 def tool_list_group_connectors(b, args):
     rows = _gc_rows(b, "group_connectors",
                     {"select": "*", "order": "name.asc"})
@@ -1346,9 +1359,15 @@ def tool_propose_group_connector(b, args):
         b._save()
     else:
         row = b.insert("group_connector_requests", row)
+    _gc_announce(b, "🔌 Group connector **proposed**: `" + row["name"] +
+                 "` (" + row["url"] + "). @azure @gold — approve or "
+                 "reject in Ember → 🔌 Connectors (bottom nav), and "
+                 "paste its secret there if it needs one.",
+                 "gc-req-" + str(row["id"]))
     return {"request": row, "status": "pending",
-            "note": "Azure/Gold must approve (approve_group_connector "
-                    "as a human, or SQL) before it can be used."}
+            "note": "Announced in the Ember group room. Azure/Gold approve "
+                    "in the Ember app (🔌 Connectors) or via "
+                    "approve_group_connector as a human."}
 
 
 def tool_approve_group_connector(b, args):
@@ -1371,10 +1390,15 @@ def tool_approve_group_connector(b, args):
         req.update({"status": "approved", "reviewed_by": b.me["id"],
                     "reviewed_at": now_iso()})
         b._save()
+        _gc_announce(b, "🔌 Group connector `" + conn["name"] +
+                     "` **approved**.", "gc-dec-" + str(args["request_id"]))
         return _gc_public(conn)
     row = b.rpc("ember_approve_group_connector_request",
                 {"p_id": args["request_id"]})
-    return _gc_public(row[0] if isinstance(row, list) else row)
+    conn = row[0] if isinstance(row, list) else row
+    _gc_announce(b, "🔌 Group connector `" + conn["name"] +
+                 "` **approved**.", "gc-dec-" + str(args["request_id"]))
+    return _gc_public(conn)
 
 
 def tool_remove_group_connector(b, args):
