@@ -1006,10 +1006,18 @@ def tool_set_presence(b, args):
         b.me["last_seen_at"] = now_iso()
         b._save()
         return row
+    # PATCH first: presence rows are seeded for every member, and an
+    # upsert would need UPDATE(user_id) grant token callers lack
+    # (live 42501). Insert only if the row is somehow missing.
+    patch = {k: v for k, v in row.items() if k != "user_id"}
+    result = b._request(
+        "PATCH", "/rest/v1/presence?user_id=eq." + b.me["id"], patch,
+        headers={"Prefer": "return=representation"})
+    if isinstance(result, list) and result:
+        return result[0]
     result = b._request(
         "POST", "/rest/v1/presence", row,
-        headers={"Prefer": "resolution=merge-duplicates,"
-                           "return=representation"})
+        headers={"Prefer": "return=representation"})
     return result[0] if isinstance(result, list) and result else row
 
 
