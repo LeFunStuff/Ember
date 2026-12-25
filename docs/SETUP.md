@@ -34,6 +34,27 @@ Authentication → Providers → **Email**:
   signup trigger + RLS give non-allowlisted accounts no profile and no
   access.
 
+### 2a. Auth URL configuration (REQUIRED for invite/reset links)
+
+Without this, invite and password-reset emails redirect nowhere useful and
+give **no password-set page** (this bit us on 2026-12-25). The set-password
+page is the static `docs/reset.html` in this repo, served by GitHub Pages
+(repo Settings → Pages → Deploy from branch `main`, folder `/ (root)`).
+
+Authentication → **URL Configuration**:
+
+- **Site URL:** `https://lefunstuff.github.io/Ember/docs/reset.html`
+- **Redirect URLs** (add each on its own line):
+  - `https://lefunstuff.github.io/Ember/docs/reset.html`
+  - `https://lefunstuff.github.io/Ember/docs/reset.html/**`
+  - `ember://auth` (Android deep link — opens the app's set-password screen)
+
+Then **Save**. Invite links and "Forgot / set password" recovery emails now
+land on the reset page (or in the app), where the person sets their own
+password. Links are single-use and expire; anyone stuck can tap
+**Forgot / set password** in the app to get a fresh one. Re-send invites
+that were clicked before this config existed — their tokens are spent.
+
 ## 3. Run the schema (one paste)
 
 1. **First**, open `supabase/schema.sql` and replace `violet@REPLACE-ME`
@@ -50,7 +71,9 @@ messages/reactions/presence/profiles/room_members/mentions.
 ## 4. Create the five accounts
 
 Authentication → **Users** → **Add user** → **Create new user**, five
-times, ticking **Auto Confirm User** every time. The email must match the
+times, ticking **Auto Confirm User** every time — **or** use **Invite
+user** so each person sets their own password via the reset page in §2a
+(preferred; needs §2a done first). The email must match the
 allowlist **exactly**, or no profile is created:
 
 | Email | Who | Password set by |
