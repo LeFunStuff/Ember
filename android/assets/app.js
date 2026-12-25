@@ -170,6 +170,7 @@ const S = {
   lastSeenMsgAt: null,
   typingSentAt: 0,
   pollTimer: null,
+  presenceTimer: null,
   ws: null,
   wsRef: 0,
   demoTimers: []
@@ -216,10 +217,15 @@ function typingUsers(roomId) {
   }).map(uid => profileOf(uid));
 }
 function presenceState(uid) {
+  /* Own status is never offline while signed in and foregrounded. */
+  if (uid && uid === myId() && S.session && !document.hidden) return "online";
   const p = S.presence[uid];
   if (!p) return "offline";
   if (p.updated_at && Date.now() - new Date(p.updated_at).getTime() > 90000) return "offline";
-  return p.state || "online";
+  /* DB states are active/idle/offline; UI words are online/away/offline. */
+  if (p.state === "active" || p.state === "online") return "online";
+  if (p.state === "idle" || p.state === "away") return "away";
+  return "offline";
 }
 function avatarHtml(p, sizeClass, withDot) {
   const colour = (p && p.theme_colour) || "#697177";
@@ -561,8 +567,13 @@ async function loadRealData() {
 
 async function pushPresence(state, typingRoomId) {
   if (isDemo() || !S.session) return;
+  /* Schema check constraint: state in ('active','idle','offline').
+     Sending UI words ('online'/'away') was silently rejected — that
+     was the everyone-offline bug (2026-12-25). */
+  const dbState = { online: "active", active: "active", away: "idle",
+    idle: "idle", offline: "offline" }[state] || "active";
   const body = {
-    user_id: myId(), state: state || "online",
+    user_id: myId(), state: dbState,
     typing_room_id: typingRoomId || null,
     typing_expires_at: typingRoomId ? new Date(Date.now() + 4000).toISOString() : null,
     updated_at: nowISO()
@@ -575,6 +586,37 @@ async function pushPresence(state, typingRoomId) {
     } catch (e2) { /* presence is best-effort */ }
   }
   S.presence[myId()] = Object.assign({}, S.presence[myId()], body);
+}
+/* Presence heartbeat: refresh updated_at every 30s (stale cutoff is
+   90s) so a foregrounded user never lapses to offline; backgrounded
+   reports idle. Also re-reads everyone's presence so members/chat
+   lists stay live even if a realtime frame was missed. */
+async function refreshPresence() {
+  if (isDemo() || !S.session) return;
+  try {
+    const rows = await SB.rest("presence", "select=*");
+    (rows || []).forEach(r => { S.presence[r.user_id] = r; });
+    if (["members", "list"].includes(S.view)) render();
+    else renderTypingBits();
+  } catch (e) { /* best-effort */ }
+}
+function startPresenceHeartbeat() {
+  stopPresenceHeartbeat();
+  if (isDemo() || !S.session) return;
+  pushPresence(document.hidden ? "away" : "online", null);
+  S.presenceTimer = setInterval(() => {
+    if (!S.session) return;
+    const mine = S.presence[myId()];
+    const typing = mine && mine.typing_expires_at &&
+      new Date(mine.typing_expires_at).getTime() > Date.now()
+      ? mine.typing_room_id : null;
+    pushPresence(document.hidden ? "away" : "online", typing);
+    refreshPresence();
+  }, 30000);
+}
+function stopPresenceHeartbeat() {
+  if (S.presenceTimer) clearInterval(S.presenceTimer);
+  S.presenceTimer = null;
 }
 
 /* Realtime: Phoenix protocol over websocket. postgres_changes for
@@ -625,7 +667,8 @@ function connectRealtime() {
     else if (table === "reactions") refreshReactionsSoon();
     else if (table === "presence" && rec) {
       S.presence[rec.user_id] = rec;
-      renderTypingBits();
+      if (S.view === "members") render();
+      else renderTypingBits();
     } else if (table === "room_members" && rec) {
       const list = S.roomMembers[rec.room_id] || [];
       const i = list.findIndex(m => m.user_id === rec.user_id);
@@ -1940,6 +1983,7 @@ function viewSettings() {
   $("#set-config").onclick = () => { S.error = ""; S.view = "config"; render(); };
   $("#set-logout").onclick = async () => {
     if (isDemo()) { leaveDemo(); return; }
+    stopPresenceHeartbeat();
     await pushPresence("offline", null);
     stopPolling();
     if (S.ws) { try { S.ws.close(); } catch (e) { } S.ws = null; }
@@ -1957,6 +2001,7 @@ function enterApp() {
   render();
   connectRealtime();
   startPolling();
+  startPresenceHeartbeat();
 }
 function enterDemo() {
   Config.data.demo = true;
@@ -1989,6 +2034,7 @@ window.__emberBack = function () {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && S.session && !isDemo()) {
     pushPresence("online", null);
+    refreshPresence();
     if (!S.ws) connectRealtime();
   } else if (document.hidden && S.session && !isDemo()) {
     pushPresence("away", null);
