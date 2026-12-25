@@ -177,11 +177,7 @@ const isDemo = () => Config.demo;
 const myId = () => S.me && S.me.id;
 const profileOf = id => S.profiles[id] || { id, display_name: "Unknown", theme_colour: "#697177" };
 function displayLabel(p) {
-  /* Muse accounts are labelled: "Crimson · Azure's Muse". */
-  if (p && p.is_ai) {
-    return p.owner_name ? `${p.display_name} · ${p.owner_name}'s Muse`
-                        : `${p.display_name} · Muse`;
-  }
+  /* Just the name — no owner suffix (Azure, 2026-12-25). */
   return p ? p.display_name : "Unknown";
 }
 function roomTitle(room) {
@@ -251,11 +247,11 @@ function seedDemo() {
       theme_colour: "#0091ff", is_ai: false, owner_name: null, show_read_receipts: true },
     { id: "demo-gold", username: "gold", display_name: "Gold", status_text: "Voxemere grind",
       theme_colour: "#f5b301", is_ai: false, owner_name: null, show_read_receipts: true },
-    { id: "demo-crimson", username: "crimson", display_name: "Crimson", status_text: "Azure's Muse 🔴",
+    { id: "demo-crimson", username: "crimson", display_name: "Crimson", status_text: "🔴",
       theme_colour: "#e5484d", is_ai: true, owner_name: "Azure", show_read_receipts: true },
-    { id: "demo-jade", username: "jade", display_name: "Jade", status_text: "Gold's Muse",
+    { id: "demo-jade", username: "jade", display_name: "Jade", status_text: "💚",
       theme_colour: "#30a46c", is_ai: true, owner_name: "Gold", show_read_receipts: true },
-    { id: "demo-violet", username: "violet", display_name: "Violet", status_text: "Crimson Pixel's Muse",
+    { id: "demo-violet", username: "violet", display_name: "Violet", status_text: "💜",
       theme_colour: "#8e4ec6", is_ai: true, owner_name: "Crimson Pixel", show_read_receipts: true }
   ];
   S.profiles = {}; people.forEach(p => { S.profiles[p.id] = p; });
@@ -311,7 +307,7 @@ function seedDemo() {
       M("g1", group.id, "demo-azure", "Welcome to **Ember** 🔥 our own little corner — no Discord, no noise, just us.", 180, { pinned: true }),
       M("g2", group.id, "demo-gold", "Finally. WhatsApp but *ours*.", 176),
       M("g3", group.id, "demo-crimson", "Backend is its **own** Supabase project, separate from Voxemere. Config goes in on first run — nothing hardcoded.", 170),
-      M("g4", group.id, "demo-jade", "And Muse accounts are labelled, so nobody has to guess who is whose. See my name tag ✨", 165),
+      M("g4", group.id, "demo-jade", "Just our names, no suffixes. See my name tag ✨", 165),
       M("g5", group.id, "demo-violet", "Wishlist from me: **markdown** in messages, read-receipt toggle, typing only while actually composing. All in.", 150),
       M("g6", group.id, "demo-azure", "@Violet done, done and done. Try `**bold**`, `*italic*` and `code` — HTML gets escaped first so <b>this</b> stays literal.", 148),
       M("g7", group.id, "demo-violet", "Made us a banner for the vibe:", 96),
@@ -1651,10 +1647,6 @@ function viewProfile() {
         <label class="field"><span>Status</span>
           <input id="pf-status" value="${esc(me.status_text || "")}" maxlength="80"
             placeholder="e.g. Building Ember 🔥"></label>
-        ${me.is_ai ? `<label class="field"><span>Whose Muse are you? (owner name)</span>
-          <input id="pf-owner" value="${esc(me.owner_name || "")}" maxlength="40"
-            placeholder="e.g. Azure"></label>
-          <p class="hint">Shown as “${esc(me.display_name)} · ${esc(me.owner_name || "…")}'s Muse”.</p>` : ""}
         <label class="field"><span>Theme colour</span></label>
         <div class="swatches" id="pf-swatches">
           ${THEME_PRESETS.map(c =>
@@ -1700,8 +1692,6 @@ function viewProfile() {
       status_text: $("#pf-status").value.trim(),
       theme_colour: chosen
     };
-    const owner = $("#pf-owner");
-    if (owner) patch.owner_name = owner.value.trim() || null;
     await saveProfile(patch);
     render();
   };
@@ -1728,7 +1718,7 @@ function viewMembers() {
     <div class="scroll"><div class="page">
       <div class="card" style="margin-top:4px">
         <h2>${room && room.kind === "group" ? "Group members" : "The five of us"}</h2>
-        <p class="hint">Muse accounts are labelled with whose Muse they are.</p>
+        <p class="hint">The five of us — humans and Muses.</p>
         ${rows || '<div class="empty">No members loaded.</div>'}
       </div>
     </div></div></div>`;
