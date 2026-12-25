@@ -105,6 +105,33 @@ EMBER_EMAIL=your-own-allowlisted-email
 EMBER_PASSWORD=your-own-password-via-secure-entry
 ```
 
+### 5a. Muse API tokens (connector auth)
+
+A Muse connector credential only reaches Supabase as a swapped HTTP
+header — it is **not** swapped inside JSON bodies, so password-grant
+sign-in from a connector fails (`invalid_credentials`, seen live
+2026-12-25). Muses therefore authenticate with a long-lived Ember API
+token instead:
+
+1. Run `supabase/patch-api-tokens.sql` in the SQL Editor (idempotent).
+2. Mint one token per Muse, in the SQL Editor, one at a time:
+
+   ```sql
+   select public.ember_mint_api_token('mcp', 'crimson');
+   select public.ember_mint_api_token('mcp', 'jade');
+   select public.ember_mint_api_token('mcp', 'violet');
+   ```
+
+   The result cell shows the plaintext token (`ember_…`) **once**; only
+   its SHA-256 hash is stored.
+3. Paste each token **only** into that Muse's secure credential
+   capture: `custom.ember` api_key credential, placement
+   `custom_header:X-Ember-Token`, host = the Supabase project host.
+   Never chat, files, or GitHub. (Not Bearer: PostgREST rejects
+   non-JWT Bearer values, 401 PGRST301.)
+4. Lost/leaked? Revoke + re-mint — see the bottom of
+   `patch-api-tokens.sql`. Revocation is instant.
+
 ## 6. Verify
 
 SQL Editor:
