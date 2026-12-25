@@ -92,8 +92,13 @@ Humans only: `approve_group_connector`, `remove_group_connector`,
 ## Safety
 
 https only, no URL credentials, DNS resolved and every address must be
-globally routable (SSRF guard: no localhost/private/link-local),
-redirects refused, 30 s timeout, 2 MB response cap, `allowed_tools`
+globally routable (SSRF guard: no localhost/.local/.internal/single-label
+hosts, no private/loopback/link-local/metadata IP literals or answers).
+Egress proxies with fake DNS resolve every public hostname into
+198.18.0.0/15; those answers are verified via DNS-over-HTTPS
+(Cloudflare) — real addresses must all be global, with `.supabase.co`
+allowed if DoH is unreachable. Redirects refused, 30 s timeout, 2 MB
+response cap, `allowed_tools`
 allowlist, enable/disable kill switch, every proxied call written to
 `group_connector_audit` (actor, connector, tool, ok).
 
