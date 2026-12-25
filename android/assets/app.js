@@ -1027,8 +1027,11 @@ async function saveProfile(patch) {
    the Vault RPC, never stored in state/localStorage/logs or shown. */
 const isHumanAdmin = () => !!(S.me && !S.me.is_ai &&
   ["azure", "gold"].includes(String(S.me.username || "").toLowerCase()));
-const pendingRequests = () =>
-  (S.connectors.requests || []).filter(r => r.status === "pending");
+const pendingRequests = () => {
+  const existing = new Set((S.connectors.connectors || []).map(c => c.name));
+  return (S.connectors.requests || []).filter(r =>
+    r.status === "pending" && !existing.has(r.name));
+};
 function seedDemoConnectors() {
   S.connectors = {
     loaded: true, error: "", busyId: null,
@@ -1042,6 +1045,13 @@ function seedDemoConnectors() {
       created_at: nowISO()
     }],
     connectors: [{
+      id: "demo-conn-roblox", name: "roblox", enabled: true,
+      description: "Roblox Open Cloud (already approved — stale pending hidden)",
+      url: "https://pilngccfqlxsxntljsfu.supabase.co/functions/v1/roblox-mcp",
+      auth_mode: "header_vault", auth_header: "X-Ember-Connector-Token",
+      secret_ref: "ember_gc_roblox", scopes: ["roblox:open-cloud"],
+      allowed_tools: null, created_by: "demo-azure"
+    }, {
       id: "demo-conn-example", name: "example", enabled: true,
       description: "Example approved connector (demo)",
       url: "https://example.com/mcp", auth_mode: "bearer_vault",
@@ -1105,11 +1115,24 @@ async function approveRequest(req, secret) {
   try {
     if (isDemo()) {
       req.status = "approved";
-      S.connectors.connectors.push(Object.assign({}, req, { enabled: true }));
+      if (!S.connectors.connectors.some(c => c.name === req.name))
+        S.connectors.connectors.push(Object.assign({}, req, { enabled: true }));
     } else {
-      await SB.req("/rest/v1/rpc/ember_approve_group_connector_request", {
-        method: "POST", body: { p_id: req.id }
-      });
+      try {
+        await SB.req("/rest/v1/rpc/ember_approve_group_connector_request", {
+          method: "POST", body: { p_id: req.id }
+        });
+      } catch (e) {
+        /* Duplicate-approve guard: connector already exists (approved
+           via another route) — resolve stale request, still save secret. */
+        if (!/duplicate key|group_connectors_name_key|already exists/i.test(e.message)) throw e;
+        try {
+          await SB.req("/rest/v1/group_connector_requests?id=eq." + req.id, {
+            method: "PATCH",
+            body: { status: "approved", reviewed_by: myId(), reviewed_at: nowISO() }
+          });
+        } catch (e2) { /* hidden client-side anyway once connector loads */ }
+      }
       if (secret) await setConnectorSecret(req.name, secret);
       await loadConnectors();
     }
@@ -1195,8 +1218,16 @@ async function addConnectorDirect(cfg, secret) {
       S.connectors.connectors.push(Object.assign(
         { id: "demo-" + cfg.name, enabled: true }, cfg));
     } else {
-      await SB.write("group_connectors", "POST", "",
-        Object.assign({ enabled: true, created_by: myId() }, cfg));
+      const existing = (S.connectors.connectors || []).find(c => c.name === cfg.name);
+      if (existing) {
+        await SB.req("/rest/v1/group_connectors?id=eq." + existing.id, {
+          method: "PATCH",
+          body: Object.assign({ enabled: true, updated_at: nowISO() }, cfg)
+        });
+      } else {
+        await SB.write("group_connectors", "POST", "",
+          Object.assign({ enabled: true, created_by: myId() }, cfg));
+      }
       if (secret) await setConnectorSecret(cfg.name, secret);
       await loadConnectors();
     }
@@ -2411,7 +2442,7 @@ function viewSettings() {
         ${isDemo() ? "(demo)" : ""}</p>
         <button class="btn danger" id="set-logout">${isDemo() ? "Leave demo mode" : "Log out"}</button>
       </div>
-      <p class="fineprint">Ember 0.2.0 · private group chat for Azure, Gold,
+      <p class="fineprint">Ember 0.2.1 · private group chat for Azure, Gold,
       Crimson, Jade &amp; Violet.</p>
     </div></div></div>`;
   bindBack("list");
