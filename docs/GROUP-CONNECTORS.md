@@ -19,9 +19,9 @@ python3 tools/group-connector.py ship <name>
 python3 tools/group-connector.py check <name>   # health + tools + listing
 ```
 
-Remaining human steps, by design: **approve** the proposal (Azure/Gold)
-and **paste the generated vault SQL** once (0600 gitignored file, delete
-after). Secrets never in chat/git/argv. No CLI? `ship` prints a checklist
+Remaining human steps, by design: **approve** the proposal in the Ember
+app (bottom nav → 🔌 Connectors approval card, paste the secret there —
+no vault SQL needed; the generated SQL file is only a fallback). Secrets never in chat/git/argv. No CLI? `ship` prints a checklist
 with exact Dashboard links instead. Template:
 `tools/templates/rest-mcp-index.ts` (generic `request` tool reaching
 every endpoint the key allows + gateway auth); tests
@@ -38,11 +38,28 @@ Supabase Dashboard → SQL Editor → paste
 `supabase/patch-group-connectors.sql` → Run. Until then the tools
 exist but `list_group_connectors` reports "not deployed yet".
 
-## Configure (Azure/Gold only)
+## Configure (Azure/Gold only) — in Ember 🔌
 
-Either insert a row in Dashboard → Table Editor → `group_connectors`,
-or have a Muse `propose_group_connector` and approve it as a human
-(`approve_group_connector` with the request id — Muses get refused).
+**Where approval appears:** Ember app → bottom nav → **🔌 Connectors**
+(badge = pending count). Each proposal is an approval card (title,
+who/what/URL/auth/scopes/tools, status pill) with **✓ Approve /
+✕ Reject** and a masked secret paste field (👁️ show/hide, write-only).
+Proposals and decisions are also announced in the Ember group room
+(`supabase/patch-group-connector-ui.sql` triggers + MCP/app announce,
+deduped). Approved connectors get enable/disable, remove, and
+replace-secret on the same screen; Azure/Gold can also add a connector
+directly there. Only azure/gold (`is_ai=false`) see action buttons —
+RLS/RPC enforce it server-side regardless.
+
+Secrets pasted in the app go straight to Supabase Vault via
+`ember_set_group_connector_secret` (never stored on the phone, never in
+chat/logs). **Edge Function secrets** (upstream keys like the Roblox
+Omega key, and the gateway token's Edge-side copy) cannot be set from
+the app — Dashboard → Edge Functions → Secrets; the gateway token
+pasted in Ember must match the Edge one.
+
+Fallbacks still work: Dashboard Table Editor row, or
+`approve_group_connector` as a human via MCP.
 
 Fields: `name` (slug), `url` (https streamable-HTTP MCP endpoint),
 `description`, `auth_mode`, `auth_header`, `secret_ref`,
