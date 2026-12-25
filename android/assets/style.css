@@ -292,3 +292,11 @@ input[type=color]::-webkit-color-swatch{border:2px dashed rgba(255,255,255,.4);b
 .secret-eye{flex:none;background:var(--panel2);border:1px solid var(--line)}
 .secret-note{display:block;color:var(--faint);font-size:12px;margin-top:6px;line-height:1.45}
 .conn-select{width:100%;background:var(--bg2);border:1px solid var(--line);border-radius:13px;padding:12px 13px;outline:none}
+
+/* ---------- scroll-to-bottom ---------- */
+.messages-wrap{flex:1;display:flex;flex-direction:column;min-height:0;position:relative}
+.scroll-bottom-btn{position:absolute;right:14px;bottom:14px;width:46px;height:46px;border-radius:50%;background:var(--panel2);border:1px solid var(--line);color:var(--accent2);font-size:22px;font-weight:800;display:grid;place-items:center;box-shadow:0 6px 20px rgba(0,0,0,.5);z-index:6}
+.scroll-bottom-btn[hidden]{display:none}
+.scroll-bottom-btn:active{background:var(--panel)}
+.sbb-badge{position:absolute;top:-6px;right:-6px;min-width:21px;height:21px;padding:0 6px;border-radius:99px;background:var(--accent);color:#fff;font-size:12px;font-weight:800;display:grid;place-items:center}
+.sbb-badge[hidden]{display:none}
