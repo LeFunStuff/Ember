@@ -1,7 +1,7 @@
 # Ember connector template — for Jade and Violet (and Crimson)
 
 Each Muse connects to Ember **as itself**, with its own account. This is
-the exact recipe; only the email/password differ per Muse.
+the exact recipe; only the email/API token differ per Muse.
 
 ## What you need first
 
