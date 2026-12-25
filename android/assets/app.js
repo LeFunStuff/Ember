@@ -149,7 +149,8 @@ const THEME_PRESETS = ["#ff6a00", "#e5484d", "#f5b301", "#30a46c", "#12a594",
 const REACTION_EMOJIS = ["❤️", "🔥", "😂", "👍", "😮", "😢", "🙏"];
 
 const S = {
-  view: "boot",            // boot | config | login | list | chat | profile | settings | members
+  view: "boot",            // boot | config | login | setpass | list | chat | profile | settings | members
+  authLink: null,          // {access_token, refresh_token, type} from invite/recovery deep link
   me: null,                // my profile row
   profiles: {},            // id -> profile
   rooms: {},               // id -> room
@@ -444,6 +445,35 @@ const SB = {
   },
   async signUp(email, password) {
     return this.req("/auth/v1/signup", { method: "POST", body: { email, password } });
+  },
+  /* Email a set/reset-password link. It lands on the static reset page
+     (docs/reset.html on GitHub Pages), which must be in the Supabase Auth
+     redirect allowlist — see docs/SETUP.md. */
+  async recover(email) {
+    const redirect = "https://lefunstuff.github.io/Ember/docs/reset.html";
+    return this.req("/auth/v1/recover?redirect_to=" + encodeURIComponent(redirect), {
+      method: "POST", body: { email }
+    });
+  },
+  /* Set a new password using the access token from an invite/recovery
+     link (deep link ember://auth#access_token=… or the reset page). */
+  async updatePassword(accessToken, password) {
+    const res = await fetch(this.url + "/auth/v1/user", {
+      method: "PUT",
+      headers: {
+        "apikey": this.key, "Content-Type": "application/json",
+        "Authorization": "Bearer " + accessToken
+      },
+      body: JSON.stringify({ password })
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (e) { data = text; }
+    if (!res.ok) {
+      throw new Error((data && (data.message || data.msg ||
+        data.error_description || data.error)) || ("HTTP " + res.status));
+    }
+    return data;
   },
   async restoreSession() {
     if (!Config.data.refreshToken || !Config.configured) return false;
@@ -944,7 +974,7 @@ const app = () => $("#app");
 function demoPill() { return isDemo() ? `<span class="demo-pill">Demo</span>` : ""; }
 function render() {
   const views = {
-    boot: viewBoot, config: viewConfig, login: viewLogin, list: viewList,
+    boot: viewBoot, config: viewConfig, login: viewLogin, setpass: viewSetPassword, list: viewList,
     chat: viewChat, profile: viewProfile, settings: viewSettings, members: viewMembers
   };
   (views[S.view] || viewBoot)();
@@ -1054,6 +1084,7 @@ function viewLogin() {
       <button class="btn" id="li-go" ${S.busy ? "disabled" : ""}>
         ${S.busy ? '<span class="spin"></span>Signing in…' : "Sign in"}</button>
       <button class="btn ghost" id="li-signup" ${S.busy ? "disabled" : ""}>Create account</button>
+      <button class="btn ghost" id="li-forgot" ${S.busy ? "disabled" : ""}>Forgot / set password</button>
       <button class="btn ghost" id="li-config">⚙️ Backend settings</button>
       <button class="btn ghost" id="li-demo">🔥 Demo mode instead</button>
       <p class="fineprint">Accounts are created in Ember's own Supabase project.
@@ -1109,9 +1140,114 @@ function viewLogin() {
       render();
     }
   };
+  $("#li-forgot").onclick = async () => {
+    const { email } = creds();
+    S.error = ""; S.notice = "";
+    if (!email) {
+      S.error = "Enter your email above first, then tap Forgot / set password.";
+      render(); return;
+    }
+    S.busy = true; render();
+    try {
+      await SB.recover(email);
+      S.busy = false;
+      S.notice = "If that email has an Ember account, a set-password link " +
+        "is on its way. Open it, set your password, then sign in here.";
+      render();
+    } catch (e) {
+      S.busy = false;
+      S.error = "Couldn't send the link: " + e.message;
+      render();
+    }
+  };
   $("#li-config").onclick = () => { S.error = ""; S.view = "config"; render(); };
   $("#li-demo").onclick = () => enterDemo();
 }
+function viewSetPassword() {
+  app().innerHTML = `<div class="screen"><div class="scroll"><div class="page">
+    <div class="hero"><div class="big-flame">🔥</div><h1>Ember</h1>
+      <p>Set your password.</p></div>
+    <div class="card">
+      ${errorBox()}${noticeBox()}
+      <label class="field"><span>New password</span>
+        <input id="sp-pass" type="password" autocomplete="new-password"
+          placeholder="At least 6 characters"></label>
+      <label class="field"><span>Repeat password</span>
+        <input id="sp-pass2" type="password" autocomplete="new-password"
+          placeholder="Same again"></label>
+      <button class="btn" id="sp-go" ${S.busy ? "disabled" : ""}>
+        ${S.busy ? '<span class="spin"></span>Setting…' : "Set password & sign in"}</button>
+      <button class="btn ghost" id="sp-cancel">Back to sign in</button>
+    </div>
+  </div></div></div>`;
+  $("#sp-cancel").onclick = () => {
+    S.authLink = null; S.error = ""; S.view = "login"; render();
+  };
+  $("#sp-go").onclick = async () => {
+    const pw = $("#sp-pass").value, pw2 = $("#sp-pass2").value;
+    S.error = ""; S.notice = "";
+    if (!S.authLink || !S.authLink.access_token) {
+      S.error = "This set-password link has expired. Use Forgot / set password to get a fresh one.";
+      S.view = "login"; render(); return;
+    }
+    if (pw.length < 6) { S.error = "Password needs at least 6 characters."; render(); return; }
+    if (pw !== pw2) { S.error = "Passwords don't match."; render(); return; }
+    S.busy = true; render();
+    try {
+      const user = await SB.updatePassword(S.authLink.access_token, pw);
+      /* The link token doubles as a session: sign straight in. */
+      S.session = {
+        access_token: S.authLink.access_token,
+        refresh_token: S.authLink.refresh_token || "",
+        user
+      };
+      if (S.authLink.refresh_token) {
+        Config.data.refreshToken = S.authLink.refresh_token;
+      }
+      if (user && user.email) Config.data.lastEmail = user.email;
+      Config.data.demo = false;
+      Config.save();
+      S.authLink = null;
+      await loadRealData();
+      S.busy = false;
+      enterApp();
+    } catch (e) {
+      S.busy = false;
+      S.error = "Couldn't set password: " + e.message;
+      render();
+    }
+  };
+}
+/* Invite/recovery deep link: ember://auth#access_token=…&type=invite|recovery
+   (MainActivity forwards the intent URI here; also works if the reset page
+   is ever opened inside the app). */
+window.__emberAuthLink = function (url) {
+  try {
+    const hash = String(url || "").split("#")[1] || "";
+    const q = new URLSearchParams(hash);
+    const access = q.get("access_token");
+    const err = q.get("error_description") || q.get("error");
+    if (err) {
+      S.error = "That link didn't work: " + err.replace(/\+/g, " ") +
+        ". Use Forgot / set password for a fresh one.";
+      S.view = "login"; render(); return;
+    }
+    if (!access) return;
+    S.authLink = {
+      access_token: access,
+      refresh_token: q.get("refresh_token") || "",
+      type: q.get("type") || ""
+    };
+    S.error = ""; S.notice = "";
+    if (!Config.configured) {
+      S.notice = "Connect Ember's backend first, then set your password.";
+      S.view = "config";
+    } else {
+      S.view = "setpass";
+    }
+    render();
+  } catch (e) { /* malformed link: ignore */ }
+};
 function sortedRooms() {
   return Object.values(S.rooms).sort((a, b) => {
     if (a.kind === "group" && b.kind !== "group") return -1;
@@ -1919,6 +2055,10 @@ async function boot() {
     return;
   }
   render(); /* boot splash */
+  if (location.hash.includes("access_token=")) {
+    window.__emberAuthLink(location.href);
+    if (S.view === "setpass" || S.view === "config") return;
+  }
   if (Config.demo) { seedDemo(); enterApp(); return; }
   if (!Config.configured) { S.view = "config"; render(); return; }
   if (await SB.restoreSession()) {
