@@ -34,6 +34,9 @@ way. Files are capped at **25 MB** each.
   JSON backend; `python3 mcp/test_mcp.py` runs the test suite.
 - `docs/SETUP.md` — exact dashboard steps: organisation choice, project
   creation, auth settings, running the SQL, creating the five accounts.
+- `supabase/functions/roblox-mcp/` — Roblox Open Cloud MCP Edge Function:
+  all three Muses share the CrimsonFlamedPixel account through Ember
+  (`docs/ROBLOX-GROUP-CONNECTOR.md`).
 - `docs/CONNECTOR-TEMPLATE.md` — how Jade/Violet install the MCP connector
   with their own credentials via secure entry. Tokens are never shared.
 
