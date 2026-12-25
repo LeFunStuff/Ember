@@ -1234,15 +1234,29 @@ def _gc_validate_config(args):
     }
 
 
+GC_BLOCKED_SUFFIXES = (".local", ".internal", ".intranet", ".lan",
+                       ".home", ".corp", ".localdomain")
+GC_BLOCKED_HOSTS = ("localhost", "metadata.google.internal",
+                    "metadata", "instance-data")
+# Egress proxies with fake DNS (e.g. Muse VMs) resolve EVERY public
+# hostname into 198.18.0.0/15 (RFC 2544 benchmarking); the proxy then
+# resolves the real address itself. Treating that as SSRF blocks all
+# connectors, so such answers are verified via DNS-over-HTTPS instead.
+GC_PROXY_FAKE_NET = ipaddress.ip_network("198.18.0.0/15")
+# Known public PaaS suffixes allowed if DoH is unreachable (still
+# https + public hostname; never IP literals / private names).
+GC_DOH_FALLBACK_SUFFIXES = (".supabase.co", ".supabase.in")
+
+
 def _gc_check_url(url):
     u = urllib.parse.urlparse(url)
     if u.scheme != "https" or not u.hostname:
         raise EmberError("group connector URL must be https://…")
     if u.username or u.password:
         raise EmberError("no credentials in connector URL")
-    host = u.hostname.lower()
-    if host in ("localhost",) or host.endswith(".local") \
-            or host.endswith(".internal"):
+    host = u.hostname.lower().rstrip(".")
+    if host in GC_BLOCKED_HOSTS or host.endswith(GC_BLOCKED_SUFFIXES) \
+            or "." not in host:
         raise EmberError("connector host is not public: " + host)
     try:
         ip = ipaddress.ip_address(host)
@@ -1253,19 +1267,64 @@ def _gc_check_url(url):
     return u
 
 
+def _gc_doh_addresses(host):
+    """Real A/AAAA via Cloudflare DoH (bypasses proxy fake DNS).
+    Returns list of ip_address, [] if no answers, None if DoH failed."""
+    addrs = []
+    for qtype in ("A", "AAAA"):
+        url = ("https://cloudflare-dns.com/dns-query?name="
+               + urllib.parse.quote(host) + "&type=" + qtype)
+        req = urllib.request.Request(
+            url, headers={"Accept": "application/dns-json"})
+        try:
+            with urllib.request.build_opener(_NoRedirect()).open(
+                    req, timeout=10) as resp:
+                data = json.loads(resp.read(65536))
+        except Exception:
+            return None
+        for ans in data.get("Answer") or []:
+            try:
+                addrs.append(ipaddress.ip_address(ans["data"]))
+            except (ValueError, KeyError):
+                pass  # CNAME etc: follow via A/AAAA of target not needed
+    return addrs
+
+
 def _gc_resolve_public(host):
-    """SSRF guard: every resolved address must be globally routable."""
+    """SSRF guard: resolved addresses must be globally routable.
+
+    Proxy fake-DNS answers (all in 198.18.0.0/15) are verified with
+    DoH: the real addresses must all be global. Any genuinely
+    private/loopback/link-local/metadata answer blocks the call.
+    IP literals were already checked in _gc_check_url."""
+    host = host.lower().rstrip(".")
+    try:
+        ip = ipaddress.ip_address(host)
+        if not ip.is_global:
+            raise EmberError(f"SSRF guard: {host} is non-public")
+        return
+    except ValueError:
+        pass
     try:
         infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
     except OSError as exc:
         raise EmberError(f"cannot resolve connector host {host}: {exc}")
     if not infos:
         raise EmberError(f"cannot resolve connector host {host}")
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if not ip.is_global:
-            raise EmberError(
-                f"SSRF guard: {host} resolves to non-public {ip}")
+    ips = [ipaddress.ip_address(info[4][0]) for info in infos]
+    if all(ip.is_global for ip in ips):
+        return
+    if all(ip in GC_PROXY_FAKE_NET for ip in ips):
+        real = _gc_doh_addresses(host)
+        if real and all(ip.is_global for ip in real):
+            return
+        if real is None and host.endswith(GC_DOH_FALLBACK_SUFFIXES):
+            return  # DoH unreachable; known public PaaS suffix
+        raise EmberError(
+            f"SSRF guard: {host} resolves to non-public {ips[0]} "
+            "and DoH verification did not confirm a public address")
+    bad = next(ip for ip in ips if not ip.is_global)
+    raise EmberError(f"SSRF guard: {host} resolves to non-public {bad}")
 
 
 def _gc_rows(b, table, params=None):
