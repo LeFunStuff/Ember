@@ -44,6 +44,8 @@ way. Files are capped at **25 MB** each.
   `tools/templates/rest-mcp-index.ts`, `ship` deploys + sets secrets +
   proposes, `check` verifies health/tools/listing (~3 min + human
   approve; see `docs/GROUP-CONNECTORS.md`).
+- `docs/SUPABASE-GROUP-CONNECTOR.md` — official Supabase MCP as an
+  Ember Group connector (project-scoped, scoped PAT in Vault).
 - `docs/CONNECTOR-TEMPLATE.md` — how Jade/Violet install the MCP connector
   with their own credentials via secure entry. Tokens are never shared.
 
