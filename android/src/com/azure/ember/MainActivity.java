@@ -119,6 +119,26 @@ public class MainActivity extends Activity {
         });
         setContentView(web);
         web.loadUrl("file:///android_asset/index.html");
+        handleAuthIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleAuthIntent(intent);
+    }
+
+    /** Invite/recovery deep link ember://auth#access_token=... -> web app.
+        Delayed slightly so app.js has booted and defined the handler. */
+    private void handleAuthIntent(Intent intent) {
+        if (intent == null) return;
+        Uri data = intent.getData();
+        if (data == null || !"ember".equals(data.getScheme())) return;
+        final String url = data.toString();
+        web.postDelayed(() -> callJs(
+            "window.__emberAuthLink && window.__emberAuthLink("
+                    + JSONObject.quote(url) + ")"), 900);
     }
 
     @Override
