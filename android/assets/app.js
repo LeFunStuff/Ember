@@ -679,6 +679,10 @@ function connectRealtime() {
       if (S.view === "members") render();
       else renderTypingBits();
     } else if (table === "room_members" && rec) {
+      if (!S.rooms[rec.room_id] && rec.user_id === myId()) {
+        refreshForUnknownRoom({ room_id: rec.room_id, sender_id: myId() });
+        return;
+      }
       const list = S.roomMembers[rec.room_id] || [];
       const i = list.findIndex(m => m.user_id === rec.user_id);
       if (i >= 0) list[i] = rec; else list.push(rec);
@@ -707,9 +711,27 @@ function refreshReactionsSoon() {
     } catch (e) { }
   }, 400);
 }
+let unknownRoomRefresh = null;
+/* A DM someone else just started: we are a member but have never loaded
+   the room, so its messages would be dropped. Reload once (debounced),
+   then surface the message + notification as normal. */
+function refreshForUnknownRoom(rec) {
+  if (unknownRoomRefresh || isDemo() || !S.session) return;
+  unknownRoomRefresh = (async () => {
+    try {
+      await loadRealData();
+      if (S.rooms[rec.room_id]) {
+        if (rec.sender_id !== myId()) maybeNotify(rec);
+        if (S.view === "list" || S.view === "members") render();
+        else if (S.view === "chat") renderMessagesOnly();
+      }
+    } catch (e) { /* polling will retrigger on the next pass */ }
+    unknownRoomRefresh = null;
+  })();
+}
 function onRemoteMessage(rec, type) {
   const list = S.messages[rec.room_id];
-  if (!list) return;
+  if (!list) { refreshForUnknownRoom(rec); return; }
   const i = list.findIndex(m => m.id === rec.id ||
     (rec.client_msg_id && m.client_msg_id === rec.client_msg_id));
   if (i >= 0) list[i] = Object.assign({}, list[i], rec);
