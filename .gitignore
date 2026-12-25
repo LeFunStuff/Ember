@@ -1,0 +1,7 @@
+android/build/
+android/debug.keystore
+*.apk
+*.idsig
+__pycache__/
+.env
+ember-mock*.json
