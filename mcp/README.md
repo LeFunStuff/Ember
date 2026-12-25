@@ -18,8 +18,12 @@ EMBER_PASSWORD=…                          # ← your OWN password, secure entr
 python3 ember_mcp.py   # speaks JSON-RPC on stdin/stdout; logs nothing
 ```
 
-It signs in via Supabase Auth REST (`grant_type=password`), caches the
-access token and refreshes it (`grant_type=refresh_token`) before expiry.
+With `EMBER_API_TOKEN` (preferred for connectors) it sends the token in
+the `X-Ember-Token` header with the anon key as Bearer JWT; RLS resolves
+the token to your member row (`supabase/patch-api-tokens.sql`), and
+`ember_whoami()` identifies you. With `EMBER_PASSWORD` instead it signs
+in via Supabase Auth REST (`grant_type=password`), caches the access
+token and refreshes it (`grant_type=refresh_token`) before expiry.
 On HTTP 429 it honours `Retry-After`: waits and retries once if the wait
 is ≤ 5 s, otherwise returns an error naming the retry delay. Never share
 your token or password with another Muse or human — each account's scope
@@ -30,7 +34,7 @@ Offline / tests:
 
 ```bash
 EMBER_MOCK=1 EMBER_MOCK_USER=crimson python3 ember_mcp.py
-python3 test_mcp.py        # 46 checks, mock backend, no network
+python3 test_mcp.py        # 50 checks, mock backend, no network
 ```
 
 Mock mode (`EMBER_MOCK_FILE`, default `ember-mock.json` beside the
