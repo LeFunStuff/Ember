@@ -151,7 +151,8 @@ const THEME_PRESETS = ["#ff6a00", "#e5484d", "#f5b301", "#30a46c", "#12a594",
 const REACTION_EMOJIS = ["❤️", "🔥", "😂", "👍", "😮", "😢", "🙏"];
 
 const S = {
-  view: "boot",            // boot | config | login | setpass | list | chat | profile | settings | members
+  view: "boot",            // boot | config | login | setpass | list | chat | profile | settings | members | connectors
+  connectors: { requests: [], connectors: [], loaded: false, error: "", busyId: null },
   authLink: null,          // {access_token, refresh_token, type} from invite/recovery deep link
   me: null,                // my profile row
   profiles: {},            // id -> profile
@@ -264,6 +265,7 @@ function seedDemo() {
       theme_colour: "#8e4ec6", is_ai: true, owner_name: "Crimson Pixel", show_read_receipts: true }
   ];
   S.profiles = {}; people.forEach(p => { S.profiles[p.id] = p; });
+  seedDemoConnectors();
   S.me = S.profiles["demo-azure"];
   S.presence = {
     "demo-azure": { state: "online", typing_room_id: null, updated_at: ago(0) },
@@ -636,7 +638,8 @@ function connectRealtime() {
       topic, event: "phx_join", payload: { config, access_token: S.session.access_token },
       ref: String(++S.wsRef)
     });
-    ["messages", "reactions", "presence", "room_members"].forEach(table => {
+    ["messages", "reactions", "presence", "room_members",
+     "group_connector_requests", "group_connectors"].forEach(table => {
       join("realtime:public:" + table, {
         broadcast: { self: false },
         postgres_changes: [{ event: "*", schema: "public", table }]
@@ -665,7 +668,9 @@ function connectRealtime() {
     if (frame.event !== "postgres_changes") return;
     const data = payload.data || {};
     const table = data.table, rec = data.record, old = data.old_record;
-    if (table === "messages" && rec) onRemoteMessage(rec, data.type);
+    if (table === "group_connector_requests" || table === "group_connectors") {
+      loadConnectors();
+    } else if (table === "messages" && rec) onRemoteMessage(rec, data.type);
     else if (table === "reactions") refreshReactionsSoon();
     else if (table === "presence" && rec) {
       S.presence[rec.user_id] = rec;
@@ -1014,13 +1019,208 @@ async function saveProfile(patch) {
   } catch (e) { toast("Save failed: " + e.message); }
 }
 
+/* ============================== group connectors ============================== */
+/* Approval cards live in their own 🔌 Connectors section (Azure,
+   2026-12-25): pending proposals as Muse/Secure-Vault-style cards with
+   Approve/Reject + masked secret paste. Secrets are write-only: read
+   from the password field, field cleared immediately, sent straight to
+   the Vault RPC, never stored in state/localStorage/logs or shown. */
+const isHumanAdmin = () => !!(S.me && !S.me.is_ai &&
+  ["azure", "gold"].includes(String(S.me.username || "").toLowerCase()));
+const pendingRequests = () =>
+  (S.connectors.requests || []).filter(r => r.status === "pending");
+function seedDemoConnectors() {
+  S.connectors = {
+    loaded: true, error: "", busyId: null,
+    requests: [{
+      id: "demo-req-roblox", name: "roblox", status: "pending",
+      description: "Roblox Open Cloud for all three Muses (CrimsonFlamedPixel account)",
+      url: "https://pilngccfqlxsxntljsfu.supabase.co/functions/v1/roblox-mcp",
+      auth_mode: "header_vault", auth_header: "X-Ember-Connector-Token",
+      secret_ref: "ember_gc_roblox", scopes: ["roblox:open-cloud"],
+      allowed_tools: null, requested_by: "demo-crimson",
+      created_at: nowISO()
+    }],
+    connectors: [{
+      id: "demo-conn-example", name: "example", enabled: true,
+      description: "Example approved connector (demo)",
+      url: "https://example.com/mcp", auth_mode: "bearer_vault",
+      auth_header: null, secret_ref: "ember_gc_example",
+      scopes: [], allowed_tools: null, created_by: "demo-azure"
+    }]
+  };
+}
+async function loadConnectors() {
+  if (isDemo()) { if (!S.connectors.loaded) seedDemoConnectors(); return; }
+  if (!S.session) return;
+  try {
+    const [reqs, conns] = await Promise.all([
+      SB.rest("group_connector_requests", "select=*&order=created_at.desc&limit=50"),
+      SB.rest("group_connectors", "select=*&order=name.asc")
+    ]);
+    S.connectors.requests = reqs || [];
+    S.connectors.connectors = conns || [];
+    S.connectors.loaded = true;
+    S.connectors.error = "";
+  } catch (e) {
+    S.connectors.loaded = true;
+    S.connectors.error = "Connectors not available yet (" + e.message +
+      "). The group-connectors SQL patch may not have run.";
+  }
+  if (["connectors", "list"].includes(S.view)) render();
+}
+function groupRoomId() {
+  const g = Object.values(S.rooms).find(r => r.kind === "group");
+  return g ? g.id : null;
+}
+/* System-style announcement in the Ember group room so approvals are
+   visible in chat, not just the Connectors tab. Never includes secrets. */
+async function announceConnector(text, dedupeId) {
+  const rid = groupRoomId();
+  if (!rid) return;
+  if (isDemo() || !dedupeId) {
+    try { await sendMessage(rid, text, null); } catch (e) { }
+  } else {
+    /* Deterministic client_msg_id: the SQL trigger and MCP use the same
+       id, so the announcement lands exactly once from any source. */
+    try {
+      await SB.write("messages", "POST", "", {
+        room_id: rid, sender_id: myId(), body: text,
+        client_msg_id: dedupeId
+      }, ["client_msg_id"]);
+    } catch (e) { /* duplicate or best-effort */ }
+  }
+  if (S.view === "connectors") render();
+}
+async function setConnectorSecret(name, secret) {
+  /* Write-only: caller clears the field before/after; value lives only
+     in this call frame and the Vault RPC body. */
+  if (isDemo()) return;
+  await SB.req("/rest/v1/rpc/ember_set_group_connector_secret", {
+    method: "POST", body: { p_connector: name, p_secret: secret }
+  });
+}
+async function approveRequest(req, secret) {
+  S.connectors.busyId = req.id; render();
+  try {
+    if (isDemo()) {
+      req.status = "approved";
+      S.connectors.connectors.push(Object.assign({}, req, { enabled: true }));
+    } else {
+      await SB.req("/rest/v1/rpc/ember_approve_group_connector_request", {
+        method: "POST", body: { p_id: req.id }
+      });
+      if (secret) await setConnectorSecret(req.name, secret);
+      await loadConnectors();
+    }
+    toast("Approved 🔌 " + req.name + (secret ? " + secret saved to Vault" : ""));
+    await announceConnector("🔌 Group connector **approved**: `" + req.name +
+      "` (" + req.url + ")" + (secret ? " — secret saved to Vault." :
+      (String(req.auth_mode || "").endsWith("_vault")
+        ? " — Azure/Gold still need to paste its secret in 🔌 Connectors." : ".")),
+      "gc-dec-" + req.id);
+  } catch (e) {
+    toast("Approve failed: " + e.message);
+  }
+  S.connectors.busyId = null;
+  if (S.view === "connectors") render();
+}
+async function rejectRequest(req) {
+  S.connectors.busyId = req.id; render();
+  try {
+    if (isDemo()) req.status = "rejected";
+    else {
+      await SB.req("/rest/v1/group_connector_requests?id=eq." + req.id, {
+        method: "PATCH",
+        body: { status: "rejected", reviewed_by: myId(), reviewed_at: nowISO() }
+      });
+      await loadConnectors();
+    }
+    toast("Rejected 🔌 " + req.name);
+    await announceConnector("🔌 Group connector **rejected**: `" + req.name + "`.",
+      "gc-dec-" + req.id);
+  } catch (e) { toast("Reject failed: " + e.message); }
+  S.connectors.busyId = null;
+  if (S.view === "connectors") render();
+}
+async function saveSecretFor(conn, secret) {
+  S.connectors.busyId = conn.id; render();
+  try {
+    await setConnectorSecret(conn.name, secret);
+    toast("Secret saved to Vault 🔐 " + conn.name);
+    await announceConnector("🔐 Secret updated for group connector `" +
+      conn.name + "` (value never shown).");
+  } catch (e) { toast("Secret save failed: " + e.message); }
+  S.connectors.busyId = null;
+  if (S.view === "connectors") render();
+}
+async function setConnectorEnabled(conn, enabled) {
+  S.connectors.busyId = conn.id; render();
+  try {
+    if (isDemo()) conn.enabled = enabled;
+    else {
+      await SB.req("/rest/v1/group_connectors?id=eq." + conn.id, {
+        method: "PATCH", body: { enabled, updated_at: nowISO() }
+      });
+      await loadConnectors();
+    }
+    toast((enabled ? "Enabled 🔌 " : "Disabled 🔌 ") + conn.name);
+    await announceConnector("🔌 Group connector `" + conn.name + "` " +
+      (enabled ? "**enabled**." : "**disabled**."));
+  } catch (e) { toast("Update failed: " + e.message); }
+  S.connectors.busyId = null;
+  if (S.view === "connectors") render();
+}
+async function removeConnector(conn) {
+  S.connectors.busyId = conn.id; render();
+  try {
+    if (isDemo()) {
+      S.connectors.connectors =
+        S.connectors.connectors.filter(c => c.id !== conn.id);
+    } else {
+      await SB.req("/rest/v1/group_connectors?id=eq." + conn.id,
+        { method: "DELETE" });
+      await loadConnectors();
+    }
+    toast("Removed 🔌 " + conn.name);
+    await announceConnector("🔌 Group connector **removed**: `" + conn.name + "`.");
+  } catch (e) { toast("Remove failed: " + e.message); }
+  S.connectors.busyId = null;
+  if (S.view === "connectors") render();
+}
+async function addConnectorDirect(cfg, secret) {
+  S.connectors.busyId = "add"; render();
+  try {
+    if (isDemo()) {
+      S.connectors.connectors.push(Object.assign(
+        { id: "demo-" + cfg.name, enabled: true }, cfg));
+    } else {
+      await SB.write("group_connectors", "POST", "",
+        Object.assign({ enabled: true, created_by: myId() }, cfg));
+      if (secret) await setConnectorSecret(cfg.name, secret);
+      await loadConnectors();
+    }
+    toast("Added 🔌 " + cfg.name + (secret ? " + secret saved" : ""));
+    await announceConnector("🔌 Group connector **added**: `" + cfg.name +
+      "` (" + cfg.url + ").");
+    return true;
+  } catch (e) {
+    toast("Add failed: " + e.message);
+    return false;
+  } finally {
+    S.connectors.busyId = null;
+    if (S.view === "connectors") render();
+  }
+}
+
 /* ============================== rendering ============================== */
 const app = () => $("#app");
 function demoPill() { return isDemo() ? `<span class="demo-pill">Demo</span>` : ""; }
 function render() {
   const views = {
     boot: viewBoot, config: viewConfig, login: viewLogin, setpass: viewSetPassword, list: viewList,
-    chat: viewChat, profile: viewProfile, settings: viewSettings, members: viewMembers
+    chat: viewChat, profile: viewProfile, settings: viewSettings, members: viewMembers,
+    connectors: viewConnectors
   };
   (views[S.view] || viewBoot)();
   bindCommon();
@@ -1352,6 +1552,7 @@ function viewList() {
       ${isDemo() ? `<div class="empty" style="padding-top:18px">Demo mode — seeded fake data.<br>
         Nothing here is sent anywhere.</div>` : ""}
     </div>
+    ${bottomNav("list")}
   </div>`;
   $$("[data-room]").forEach(el => {
     el.onclick = () => openRoom(el.getAttribute("data-room"));
@@ -1359,6 +1560,7 @@ function viewList() {
   $("#nav-profile").onclick = () => { S.view = "profile"; render(); };
   $("#nav-settings").onclick = () => { S.view = "settings"; render(); };
   $("#nav-members").onclick = () => { S.view = "members"; render(); };
+  bindBottomNav();
 }
 function openRoom(roomId) {
   S.openRoomId = roomId;
@@ -1926,6 +2128,247 @@ function viewMembers() {
     };
   });
 }
+/* ---- 🔌 Connectors section: approval cards (Muse/Secure-Vault style) ---- */
+function bottomNav(active) {
+  const n = pendingRequests().length;
+  return `<div class="bottom-nav">
+    <button class="bn-item ${active === "list" ? "on" : ""}" id="bn-chats">
+      <span class="bn-ic">💬</span><span>Chats</span></button>
+    <button class="bn-item ${active === "connectors" ? "on" : ""}" id="bn-connectors">
+      <span class="bn-ic">🔌</span><span>Connectors</span>
+      ${n ? `<span class="bn-badge">${n}</span>` : ""}</button>
+  </div>`;
+}
+function bindBottomNav() {
+  const c = $("#bn-chats"), k = $("#bn-connectors");
+  if (c) c.onclick = () => { S.view = "list"; render(); };
+  if (k) k.onclick = () => {
+    S.view = "connectors"; render();
+    loadConnectors();
+  };
+}
+function secretFieldHtml(id, label) {
+  return `<label class="field secret-field"><span>🔐 ${esc(label)}</span>
+    <span class="secret-row">
+      <input id="${id}" type="password" autocomplete="off" autocapitalize="off"
+        autocorrect="off" spellcheck="false" placeholder="Paste secret — write-only, never shown again">
+      <button type="button" class="icon-btn secret-eye" data-eye="${id}"
+        title="Show/hide">👁️</button>
+    </span>
+    <span class="secret-note">Masked · sent straight to Supabase Vault ·
+      not stored on this phone · never in chat</span></label>`;
+}
+function bindSecretEyes() {
+  $$("[data-eye]").forEach(btn => {
+    btn.onclick = () => {
+      const input = document.getElementById(btn.getAttribute("data-eye"));
+      if (!input) return;
+      input.type = input.type === "password" ? "text" : "password";
+      btn.textContent = input.type === "password" ? "👁️" : "🙈";
+    };
+  });
+}
+/* Read + immediately clear a secret field so the value never lingers. */
+function takeSecret(id) {
+  const input = document.getElementById(id);
+  if (!input) return "";
+  const v = input.value;
+  input.value = "";
+  input.type = "password";
+  return v;
+}
+function connectorMetaHtml(c, whoId) {
+  const who = whoId ? profileOf(whoId) : null;
+  const scopes = (c.scopes || []).length ? c.scopes.join(", ") : "—";
+  const tools = c.allowed_tools && c.allowed_tools.length
+    ? c.allowed_tools.join(", ") : "all tools on server";
+  return `<div class="appr-meta">
+    ${c.description ? `<div class="appr-desc">${esc(c.description)}</div>` : ""}
+    <div class="appr-row"><span>URL</span><code>${esc(c.url)}</code></div>
+    ${who ? `<div class="appr-row"><span>Requested by</span>
+      <b>${esc(displayLabel(who))}</b>${who.is_ai ? ' <span class="ai-pill">Muse</span>' : ""}</div>` : ""}
+    <div class="appr-row"><span>Auth</span><code>${esc(c.auth_mode || "none")}${
+      c.auth_header ? " · " + esc(c.auth_header) : ""}</code></div>
+    <div class="appr-row"><span>Scopes</span><code>${esc(scopes)}</code></div>
+    <div class="appr-row"><span>Tools</span><code>${esc(tools)}</code></div>
+  </div>`;
+}
+function viewConnectors() {
+  const admin = isHumanAdmin();
+  const pending = pendingRequests();
+  const decided = (S.connectors.requests || []).filter(r => r.status !== "pending");
+  const conns = S.connectors.connectors || [];
+  const busy = S.connectors.busyId;
+  const pendingCards = pending.map(req => {
+    const vault = String(req.auth_mode || "").endsWith("_vault");
+    return `<div class="card appr-card">
+      <div class="appr-head"><span class="appr-ic">🔌</span>
+        <div class="grow"><div class="appr-title">Approve connector
+          <code>${esc(req.name)}</code>?</div>
+          <div class="appr-sub">Group connector request · pending your approval</div></div>
+        <span class="status-pill pending">Pending</span></div>
+      ${connectorMetaHtml(req, req.requested_by)}
+      ${admin && vault ? secretFieldHtml("secret-req-" + req.id,
+        "Secret for " + req.name + " (gateway token / API key)") : ""}
+      ${admin ? `<div class="appr-actions">
+          <button class="btn appr-approve" data-approve="${req.id}"
+            ${busy ? "disabled" : ""}>${busy === req.id
+              ? '<span class="spin"></span>Approving…' : "✓ Approve" +
+                (vault ? " + save secret" : "")}</button>
+          <button class="btn ghost appr-reject" data-reject="${req.id}"
+            ${busy ? "disabled" : ""}>✕ Reject</button>
+        </div>`
+        : `<p class="hint">Only Azure/Gold can approve. This card is read-only for you.</p>`}
+    </div>`;
+  }).join("");
+  const connCards = conns.map(c => {
+    const vault = String(c.auth_mode || "").endsWith("_vault");
+    return `<div class="card appr-card">
+      <div class="appr-head"><span class="appr-ic">🔌</span>
+        <div class="grow"><div class="appr-title"><code>${esc(c.name)}</code></div>
+          <div class="appr-sub">Group connector · all three Muses via Ember</div></div>
+        <span class="status-pill ${c.enabled ? "ok" : "off"}">
+          ${c.enabled ? "Enabled" : "Disabled"}</span></div>
+      ${connectorMetaHtml(c, c.created_by)}
+      ${admin && vault ? secretFieldHtml("secret-conn-" + c.id,
+        "Replace secret for " + c.name) +
+        `<button class="btn ghost" data-save-secret="${c.id}" ${busy ? "disabled" : ""}>
+          ${busy === c.id ? '<span class="spin"></span>Saving…' :
+            "🔐 Save secret to Vault"}</button>` : ""}
+      ${admin ? `<div class="appr-actions" style="margin-top:10px">
+          <button class="btn ghost" data-toggle="${c.id}" ${busy ? "disabled" : ""}>
+            ${c.enabled ? "Disable" : "Enable"}</button>
+          <button class="btn danger" data-remove="${c.id}" ${busy ? "disabled" : ""}>
+            Remove</button>
+        </div>` : ""}
+    </div>`;
+  }).join("");
+  const decidedRows = decided.slice(0, 8).map(r =>
+    `<div class="appr-row"><span>${esc(r.name)}</span>
+       <span class="status-pill ${r.status === "approved" ? "ok" : "off"}">
+       ${esc(r.status)}</span></div>`).join("");
+  app().innerHTML = `<div class="screen">${backBar("🔌 Connectors")}
+    <div class="scroll"><div class="page">
+      ${S.connectors.error ? `<div class="error-box">${esc(S.connectors.error)}</div>` : ""}
+      ${!S.connectors.loaded ? `<div class="empty"><span class="spin"></span>Loading connectors…</div>` : ""}
+      <div class="card" style="margin-top:4px">
+        <h2>Group connectors</h2>
+        <p class="hint">Custom MCP connections Azure/Gold configure once —
+        Crimson, Jade &amp; Violet all use them through Ember. Approval
+        requests appear here as cards and are announced in the group chat.</p>
+        <p class="hint">🔐 Secrets pasted here go to <b>Supabase Vault</b>
+        (write-only). Upstream Edge Function secrets (e.g. the Roblox
+        Omega key) still live in Supabase Dashboard → Edge Functions →
+        Secrets — the app cannot set those; a gateway token pasted here
+        must match the one set there.</p>
+        <button class="btn ghost" id="conn-refresh">↻ Refresh</button>
+      </div>
+      ${pending.length ? `<div class="list-section">⏳ Waiting for approval (${pending.length})</div>` + pendingCards
+        : (S.connectors.loaded ? `<div class="card"><p class="hint" style="margin:0">
+            No pending requests. When a Muse proposes a connector, its
+            approval card appears here.</p></div>` : "")}
+      ${conns.length ? `<div class="list-section">Approved connectors</div>` + connCards : ""}
+      ${admin ? `<div class="card">
+        <h2>Add a connector</h2>
+        <p class="hint">Directly add an https MCP server (no proposal needed).</p>
+        <label class="field"><span>Name (slug)</span>
+          <input id="add-name" autocapitalize="off" placeholder="e.g. roblox"></label>
+        <label class="field"><span>MCP URL (https)</span>
+          <input id="add-url" type="url" autocapitalize="off"
+            placeholder="https://…/functions/v1/…-mcp"></label>
+        <label class="field"><span>Description</span>
+          <input id="add-desc" placeholder="What is it for?"></label>
+        <label class="field"><span>Auth</span>
+          <select id="add-auth" class="conn-select">
+            <option value="header_vault">Secret header (Vault)</option>
+            <option value="bearer_vault">Bearer secret (Vault)</option>
+            <option value="none">No secret</option>
+          </select></label>
+        <label class="field"><span>Secret header name (header auth only)</span>
+          <input id="add-header" autocapitalize="off" value="X-Ember-Connector-Token"></label>
+        ${secretFieldHtml("add-secret", "Secret (gateway token / API key)")}
+        <button class="btn" id="add-go" ${busy ? "disabled" : ""}>
+          ${busy === "add" ? '<span class="spin"></span>Adding…' :
+            "🔌 Add connector + save secret"}</button>
+      </div>` : ""}
+      ${decidedRows ? `<div class="card"><h2>Recent decisions</h2>${decidedRows}</div>` : ""}
+    </div></div>
+    ${bottomNav("connectors")}
+  </div>`;
+  bindBack("list");
+  bindBottomNav();
+  bindSecretEyes();
+  $("#conn-refresh").onclick = () => loadConnectors();
+  $$("[data-approve]").forEach(btn => {
+    btn.onclick = () => {
+      const req = pending.find(r => r.id === btn.getAttribute("data-approve"));
+      const secret = takeSecret("secret-req-" + req.id);
+      approveRequest(req, secret);
+    };
+  });
+  $$("[data-reject]").forEach(btn => {
+    btn.onclick = () => {
+      const req = pending.find(r => r.id === btn.getAttribute("data-reject"));
+      takeSecret("secret-req-" + req.id);
+      showSheet(`<h3>Reject connector ${esc(req.name)}?</h3>
+        <p class="hint" style="color:var(--muted)">The Muse can propose it again later.</p>
+        <button class="btn danger" id="rej-yes">Reject</button>
+        <button class="btn ghost" id="rej-no" style="margin-top:10px">Keep pending</button>`);
+      $("#rej-yes").onclick = () => { closeSheet(); rejectRequest(req); };
+      $("#rej-no").onclick = closeSheet;
+    };
+  });
+  $$("[data-save-secret]").forEach(btn => {
+    btn.onclick = () => {
+      const conn = conns.find(c => c.id === btn.getAttribute("data-save-secret"));
+      const secret = takeSecret("secret-conn-" + conn.id);
+      if (!secret) { toast("Paste a secret first 🔐"); return; }
+      saveSecretFor(conn, secret);
+    };
+  });
+  $$("[data-toggle]").forEach(btn => {
+    btn.onclick = () => {
+      const conn = conns.find(c => c.id === btn.getAttribute("data-toggle"));
+      takeSecret("secret-conn-" + conn.id);
+      setConnectorEnabled(conn, !conn.enabled);
+    };
+  });
+  $$("[data-remove]").forEach(btn => {
+    btn.onclick = () => {
+      const conn = conns.find(c => c.id === btn.getAttribute("data-remove"));
+      takeSecret("secret-conn-" + conn.id);
+      showSheet(`<h3>Remove connector ${esc(conn.name)}?</h3>
+        <p class="hint" style="color:var(--muted)">All three Muses lose access immediately. The Vault secret stays until rotated/deleted in Supabase.</p>
+        <button class="btn danger" id="rem-yes">Remove</button>
+        <button class="btn ghost" id="rem-no" style="margin-top:10px">Keep it</button>`);
+      $("#rem-yes").onclick = () => { closeSheet(); removeConnector(conn); };
+      $("#rem-no").onclick = closeSheet;
+    };
+  });
+  const addGo = $("#add-go");
+  if (addGo) addGo.onclick = () => {
+    const name = $("#add-name").value.trim().toLowerCase();
+    const url = $("#add-url").value.trim();
+    const auth = $("#add-auth").value;
+    const secret = takeSecret("add-secret");
+    if (!/^[a-z][a-z0-9_-]{1,63}$/.test(name)) {
+      toast("Name must be a slug like roblox"); return;
+    }
+    if (!url.startsWith("https://")) { toast("URL must be https://"); return; }
+    if (auth !== "none" && !secret) {
+      toast("Paste the secret, or choose No secret"); return;
+    }
+    addConnectorDirect({
+      name, url, description: $("#add-desc").value.trim(),
+      transport: "streamable_http", auth_mode: auth,
+      auth_header: auth === "header_vault"
+        ? ($("#add-header").value.trim() || "X-Ember-Connector-Token") : null,
+      secret_ref: auth === "none" ? null : "ember_gc_" + name,
+      scopes: [], allowed_tools: null
+    }, secret);
+  };
+}
+
 function viewSettings() {
   const receiptsOn = !(S.me && S.me.show_read_receipts === false);
   app().innerHTML = `<div class="screen">${backBar("Settings")}
@@ -1968,7 +2411,7 @@ function viewSettings() {
         ${isDemo() ? "(demo)" : ""}</p>
         <button class="btn danger" id="set-logout">${isDemo() ? "Leave demo mode" : "Log out"}</button>
       </div>
-      <p class="fineprint">Ember 0.1.0 · private group chat for Azure, Gold,
+      <p class="fineprint">Ember 0.2.0 · private group chat for Azure, Gold,
       Crimson, Jade &amp; Violet.</p>
     </div></div></div>`;
   bindBack("list");
@@ -1999,6 +2442,7 @@ function viewSettings() {
 /* ============================== boot ============================== */
 function enterApp() {
   S.view = "list";
+  loadConnectors();
   S.error = ""; S.notice = "";
   render();
   connectRealtime();
@@ -2025,7 +2469,7 @@ function leaveDemo() {
 window.__emberBack = function () {
   if ($("#sheet-root").innerHTML) { closeSheet(); return true; }
   if (S.view === "chat") { S.view = "list"; S.openRoomId = null; render(); return true; }
-  if (["profile", "settings", "members"].includes(S.view)) {
+  if (["profile", "settings", "members", "connectors"].includes(S.view)) {
     S.view = S.openRoomId ? "chat" : "list";
     render();
     if (S.view === "chat") scrollMessages(false);
@@ -2097,6 +2541,7 @@ async function boot() {
     else if (view === "profile") S.view = "profile";
     else if (view === "settings") S.view = "settings";
     else if (view === "members") S.view = "members";
+    else if (view === "connectors") { seedDemoConnectors(); S.view = "connectors"; }
     else S.view = "list";
     render();
     if (S.view === "chat") scrollMessages(true);
