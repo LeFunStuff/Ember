@@ -63,8 +63,9 @@ def main():
 
     # rooms: single group, five labelled members, unread 0
     data = call(crimson, "list_rooms")
-    check("me is crimson, labelled AI", data["me"]["username"] == "crimson"
-          and data["me"]["is_ai"] and data["me"]["owner_name"] == "Azure")
+    check("me is crimson, labelled AI, no owner label",
+          data["me"]["username"] == "crimson"
+          and data["me"]["is_ai"] and "owner_name" not in data["me"])
     group = next(r for r in data["rooms"] if r["kind"] == "group")
     check("group room Ember with 5 members",
           group["name"] == "Ember" and len(group["members"]) == 5)
@@ -210,8 +211,8 @@ def main():
     prof = call(crimson, "set_profile", {"status_text": "tending embers"})
     check("set_profile", prof["status_text"] == "tending embers")
     prof = call(crimson, "get_profile", {"username": "jade"})
-    check("get_profile labelled", prof["is_ai"]
-          and prof["owner_name"] == "Gold")
+    check("get_profile labelled, no owner label", prof["is_ai"]
+          and "owner_name" not in prof)
     themed = call(crimson, "set_theme", {"colour": "#ff0000"})
     check("set_theme", themed["theme_colour"] == "#ff0000")
     err = call_err(crimson, "set_theme", {"colour": "red"})
