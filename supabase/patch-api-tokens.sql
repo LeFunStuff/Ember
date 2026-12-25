@@ -276,7 +276,7 @@ grant update (last_read_at) on public.room_members to anon;
 grant update (body, edited_at, deleted_at, pinned, pinned_by)
   on public.messages to anon;
 grant update (seen_at) on public.mentions to anon;
-grant update (state, typing_room_id, typing_expires_at, updated_at)
+grant update (user_id, state, typing_room_id, typing_expires_at, updated_at)
   on public.presence to anon;
 -- allowlist + api_tokens stay fully revoked from anon (see above).
 
